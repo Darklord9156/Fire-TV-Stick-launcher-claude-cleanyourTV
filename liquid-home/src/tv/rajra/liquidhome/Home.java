@@ -85,7 +85,7 @@ public final class Home extends Activity {
     private static final String PREFS = "liquid-home";
     private static final String DISPLAY_NAME_KEY = "display_name";
     private static final String NAME_SETUP_COMPLETE = "name_setup_complete";
-    private static final String FOCUS_EFFECT_COLOR_KEY = "focus_effect_color_index";
+
     private static final String ANIMATION_PROFILE_KEY = "animation_profile_classic";
     private static final String MAIN_ROW_KEY = "main_row_packages";
     private static final String ALL_APPS_ORDER_KEY = "all_apps_order";
@@ -94,14 +94,15 @@ public final class Home extends Activity {
         "com.amazon.amazonvideo.livingroom", "com.amazon.avod", "com.disney.disneyplus", "com.zee5.amazon",
         "com.sonyliv", "com.apple.atve.amazon.appletv", "com.nuvio.tv", "com.stremio.one"
     };
-    private static final String[] FOCUS_EFFECT_COLOR_NAMES = {
-        "Emerald Green", "Magenta Pink", "Midnight Blue", "Royal Purple", "Crimson Red",
-        "Burnt Orange", "Teal", "Lime Green", "Slate Grey", "Antique Gold"
-    };
-    private static final int[] FOCUS_EFFECT_COLORS = {
-        0xFF00651E, 0xFF8A0054, 0xFF03309B, 0xFF4B1593, 0xFF970009,
-        0xFFA43900, 0xFF006565, 0xFF4B8100, 0xFF424B54, 0xFF8E6100
-    };
+    private static final String[] STYLES = {"Smoked Glass", "Colour on Focus", "Clear Glass"};
+    private static final int[] DEFAULT_GLASS = {45, 50, 75};
+    private int iconStyle, transparency;
+    private int accent = 0xff86caff, glassBase, luminous;
+    private static final class WallpaperPalette {
+        final int tint, shade;
+        WallpaperPalette(int tint, int shade) { this.tint = tint; this.shade = shade; }
+    }
+    private final LruCache<String,WallpaperPalette> palettes = new LruCache<>(16);
     private static final String BUILTIN = "builtin";
     private static final String NO_WALLPAPER = "__none__";
     private static final String BUILTIN_WALLPAPER_DELETED_KEY = "builtin_wallpaper_deleted";
@@ -137,7 +138,8 @@ public final class Home extends Activity {
         "com.amazon.gamehub", "com.amazon.minitv.android.app", "com.amazon.bueller.photos",
         "com.amazon.ftv.downloader", "com.amazon.imdb.tv.android.app", "com.imdb.livingroom.firetv",
         "com.amazon.cloud9", "com.amazon.bueller.music", "com.amazon.tv.livetv",
-        "com.android.documentsui", "com.amazon.ftv.screensaver"
+        "com.android.documentsui", "com.amazon.ftv.screensaver",
+        "com.amazon.ssm", "com.amazon.shoptv.firetv.client", "com.amazon.hedwig"
     ));
     private static final HashSet<String> EXCLUDED_ALL_APP_LABELS = new HashSet<>(Arrays.asList(
         "amazon game center", "game center", "kids", "amazon kids", "amazon minitv", "minitv",
@@ -273,6 +275,8 @@ public final class Home extends Activity {
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        iconStyle = Math.max(0, Math.min(2, prefs.getInt("icon_style", 0)));
+        readTransparency();
         if (!prefs.contains(DISPLAY_NAME_KEY)) {
             String configuredName = getString(R.string.configured_display_name);
             if (configuredName != null && !configuredName.trim().isEmpty()) {
@@ -1019,7 +1023,7 @@ public final class Home extends Activity {
         floatingNav.setClipChildren(false); floatingNav.setClipToPadding(false);
         floatingNav.setPadding(0, dp(8), 0, dp(8));
         addFloatingButton("Wi-Fi", "wifi", NavGlyph.WIFI);
-        addFloatingButton("Remotes & Bluetooth Devices", "bluetooth", NavGlyph.BLUETOOTH);
+        addFloatingButton("Bluetooth Devices", "bluetooth", NavGlyph.BLUETOOTH);
         addFloatingButton("Settings", "settings", NavGlyph.SETTINGS);
         addFloatingButton("Fire TV Settings", "fire-settings", NavGlyph.FIRE_SETTINGS);
         FrameLayout.LayoutParams navLp = new FrameLayout.LayoutParams(WRAP, navExpandedSize + dp(16), Gravity.TOP | Gravity.RIGHT);
@@ -2106,15 +2110,73 @@ public final class Home extends Activity {
     private void buildSettings() {
         LinearLayout column = pageColumn(); column.addView(pageTitle("Settings", "A few thoughtful ways to make this home yours."));
         LinearLayout list = new LinearLayout(this); list.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(MATCH, WRAP); listLp.topMargin = dp(18); column.addView(list, listLp);
-        column.post(() -> {
-            ViewGroup.LayoutParams params = list.getLayoutParams();
-            params.width = Math.round(column.getWidth() * .42f);
-            list.setLayoutParams(params);
-        });
+        LinearLayout body = new LinearLayout(this);
+        body.setClipChildren(false);
+        list.setClipChildren(false);
+        list.setClipToPadding(false);
+        body.setGravity(Gravity.CENTER_VERTICAL);
+        column.addView(body, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        body.addView(list, new LinearLayout.LayoutParams(0, WRAP, .42f));
+        FrameLayout previewHost = new FrameLayout(this);
+        body.addView(previewHost, new LinearLayout.LayoutParams(0, WRAP, .58f));
+        LinearLayout sample = new LinearLayout(this);
+        sample.setOrientation(LinearLayout.VERTICAL);
+        sample.setGravity(Gravity.CENTER);
+        sample.setPadding(dp(14), dp(14), dp(14), dp(8));
+        sample.setBackground(round(0x28081420, dp(18)));
+        FrameLayout.LayoutParams panel = new FrameLayout.LayoutParams(dp(312), WRAP, Gravity.CENTER);
+        panel.bottomMargin = dp(9);
+        previewHost.addView(sample, panel);
+        List<AppItem> examples = favorites.isEmpty() ? apps : favorites;
+        LinearLayout examplesRow = new LinearLayout(this);
+        examplesRow.setGravity(Gravity.CENTER);
+        for (int i = 0; i < Math.min(2, examples.size()); i++) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(128), dp(72));
+            lp.setMargins(dp(6), 0, dp(6), 0);
+            RoundedTileArtView tile = new RoundedTileArtView(examples.get(i), dp(12));
+            examplesRow.addView(tile, lp);
+            if (i == 0) tile.focusLogo(true);
+        }
+        sample.addView(examplesRow, new LinearLayout.LayoutParams(MATCH, WRAP));
         addSettingsAction(list, "Greeting name", "Choose the name shown on your home screen", "R", () -> promptForGreetingName(false));
         addSettingsAction(list, "App Animation", getAnimationProfileDescription(), "▶", this::showAnimationProfilePicker);
-        addSettingsAction(list, "Focus Effect Colour", "Current: " + FOCUS_EFFECT_COLOR_NAMES[getFocusEffectColorIndex()], "●", this::showFocusEffectColorPicker);
+        addSettingsAction(list, "Icon Style", STYLES[iconStyle], "●", () ->
+            new AlertDialog.Builder(this).setTitle("Icon Style")
+                .setSingleChoiceItems(STYLES, iconStyle, (dialog, which) -> {
+                    iconStyle = which;
+                    prefs.edit().putInt("icon_style", which).apply();
+                    readTransparency();
+                    dialog.dismiss();
+                    showPage("settings");
+                }).show());
+        android.widget.SeekBar slider = new android.widget.SeekBar(this);
+        slider.setMax(18);
+        slider.setProgress(transparency / 5);
+        slider.setFocusable(false);
+        slider.setThumbTintList(android.content.res.ColorStateList.valueOf(luminous));
+        slider.setProgressTintList(android.content.res.ColorStateList.valueOf(accent));
+        slider.setOnTouchListener((v,e) -> true);
+        LinearLayout meter = new LinearLayout(this);
+        meter.setGravity(Gravity.CENTER_VERTICAL);
+        meter.addView(slider, new LinearLayout.LayoutParams(0, WRAP, 1));
+        TextView value = text(transparency + "%", 16, Color.WHITE, Typeface.DEFAULT);
+        value.setGravity(Gravity.CENTER);
+        meter.addView(value, new LinearLayout.LayoutParams(dp(54), WRAP));
+        sample.addView(meter, new LinearLayout.LayoutParams(MATCH, dp(40)));
+        addSettingsAction(list, "Icon Transparency", "Use left and right to adjust", "◑", () -> {});
+        View control = list.getChildAt(list.getChildCount()-1);
+        control.setOnKeyListener((v,key,event) -> {
+            int step = key == KeyEvent.KEYCODE_DPAD_LEFT ? -5 : key == KeyEvent.KEYCODE_DPAD_RIGHT ? 5 : 0;
+            if (step == 0) return false;
+            if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                transparency = Math.max(0, Math.min(90, transparency + step));
+                prefs.edit().putInt("glass_" + iconStyle, transparency).apply();
+                slider.setProgress(transparency / 5);
+                value.setText(transparency + "%");
+                for (int i=0; i<examplesRow.getChildCount(); i++) examplesRow.getChildAt(i).invalidate();
+            }
+            return true;
+        });
         addSettingsAction(list, "Background", "Choose a photo from your Fire TV folder", "◐", () -> showPage("background"));
         addSettingsAction(list, "Amazon Home", "Return to the original Fire TV home screen", "⌂", this::openAmazonHome);
         pageHost.addView(column, new LinearLayout.LayoutParams(MATCH, MATCH));
@@ -2142,46 +2204,54 @@ public final class Home extends Activity {
                 .show();
     }
 
-    private int getFocusEffectColorIndex() {
-        return Math.max(0, Math.min(FOCUS_EFFECT_COLORS.length - 1,
-                prefs == null ? 0 : prefs.getInt(FOCUS_EFFECT_COLOR_KEY, 0)));
+    private void readTransparency() {
+        transparency = prefs.getInt("glass_" + iconStyle, DEFAULT_GLASS[iconStyle]);
     }
 
-    /** The colour a palette entry actually renders as on tiles (same lift/brightness as the focus stroke). */
-    private static int focusDisplayColor(int c) {
-        float lift = .14f, brightness = 1.30f;
-        return Color.rgb(
-                Math.min(255, Math.round((Color.red(c) + (255 - Color.red(c)) * lift) * brightness)),
-                Math.min(255, Math.round((Color.green(c) + (255 - Color.green(c)) * lift) * brightness)),
-                Math.min(255, Math.round((Color.blue(c) + (255 - Color.blue(c)) * lift) * brightness)));
-    }
+    private int getFocusEffectColor() { return accent; }
 
-    private int getFocusEffectColor() { return FOCUS_EFFECT_COLORS[getFocusEffectColorIndex()]; }
-
-    private void showFocusEffectColorPicker() {
-        int selected = getFocusEffectColorIndex();
-        CharSequence[] options = new CharSequence[FOCUS_EFFECT_COLOR_NAMES.length];
-        for (int i = 0; i < FOCUS_EFFECT_COLOR_NAMES.length; i++) {
-            SpannableString option = new SpannableString("●  " + FOCUS_EFFECT_COLOR_NAMES[i]);
-            option.setSpan(new ForegroundColorSpan(focusDisplayColor(FOCUS_EFFECT_COLORS[i])), 0, 1,
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            options[i] = option;
+    private void updatePalette(String key) {
+        if (!(wallpaperView.getDrawable() instanceof android.graphics.drawable.BitmapDrawable)) return;
+        WallpaperPalette palette = palettes.get(key);
+        if (palette == null) {
+            Bitmap b = ((android.graphics.drawable.BitmapDrawable) wallpaperView.getDrawable()).getBitmap();
+            float[] hsv = new float[3];
+            float[] votes = new float[24];
+            float total = 0, light = 0;
+            int peak = 0;
+            for (int y=0; y<24; y++) for (int x=0; x<40; x++) {
+                int pixel = b.getPixel(x*b.getWidth()/40, y*b.getHeight()/24);
+                light += .2126f*Color.red(pixel) + .7152f*Color.green(pixel) + .0722f*Color.blue(pixel);
+                Color.colorToHSV(pixel, hsv);
+                int bin = Math.round(hsv[0]/15) % 24;
+                float weight = hsv[1]*hsv[2];
+                total += weight;
+                votes[bin] += weight;
+                if (votes[bin] > votes[peak]) peak = bin;
+            }
+            int tint = Color.HSVToColor(new float[]{peak*15f, Math.min(.55f,total/150f), .84f});
+            // Limit bright wallpaper luminance behind the white clock, controls and transparent tiles.
+            int shade = Math.round(255f * Math.max(0f, 1f - 108f / Math.max(1f, light / 960f)));
+            palettes.put(key, palette = new WallpaperPalette(tint, shade));
         }
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Focus Effect Colour")
-                .setSingleChoiceItems(options, selected, (choiceDialog, index) -> {
-                    prefs.edit().putInt(FOCUS_EFFECT_COLOR_KEY, index).apply();
-                    for (GlassCard card : homeFavoriteCards) card.refreshFocusEffectColor();
-                    for (GlassCard card : homeAllAppCards) card.refreshFocusEffectColor();
-                    for (GlassCard card : navButtons) card.refreshFocusEffectColor();
-                    Toast.makeText(this, FOCUS_EFFECT_COLOR_NAMES[index] + " focus colour applied", Toast.LENGTH_SHORT).show();
-                    choiceDialog.dismiss();
-                    mainHandler.post(() -> { if ("settings".equals(page)) showPage("settings"); });
-                })
-                .setNegativeButton("Close", null)
-                .create();
-        dialog.show();
+        if (palette.shade == 0) wallpaperView.clearColorFilter();
+        else wallpaperView.setColorFilter(Color.argb(palette.shade,0,0,0), android.graphics.PorterDuff.Mode.SRC_ATOP);
+        int color = palette.tint;
+        accent = color;
+        glassBase = Color.rgb(Color.red(color)/5, Color.green(color)/5, Color.blue(color)/5);
+        luminous = Color.rgb(164+Color.red(color)/3,164+Color.green(color)/3,164+Color.blue(color)/3);
+        refreshGlass(root);
     }
+
+    private void refreshGlass(View v) {
+        if (v instanceof GlassCard) ((GlassCard)v).refreshFocusEffectColor();
+        if (v instanceof RoundedTileArtView) { ((RoundedTileArtView)v).tint(); v.invalidate(); }
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup)v;
+            for (int i=0;i<group.getChildCount();i++) refreshGlass(group.getChildAt(i));
+        }
+    }
+
 
     private void buildBackgrounds() {
         FrameLayout gallery = new FrameLayout(this);
@@ -2578,7 +2648,22 @@ public final class Home extends Activity {
                 ((BitmapDrawable) copy).setAntiAlias(true);
             }
             Rect originalBounds = new Rect(copy.getBounds());
-            try { copy.setBounds(0, 0, w, h); copy.draw(new Canvas(full)); }
+            try {
+                // A single bilinear reduction can skip fine strokes between samples.
+                // Use one bounded intermediate for large raster banners only.
+                if (copy instanceof BitmapDrawable && k < .5f && Math.max(w,h) <= 384) {
+                    Bitmap intermediate = Bitmap.createBitmap(w*2, h*2, Bitmap.Config.ARGB_8888);
+                    try {
+                        copy.setBounds(0, 0, w*2, h*2);
+                        copy.draw(new Canvas(intermediate));
+                        new Canvas(full).drawBitmap(intermediate, null, new Rect(0,0,w,h),
+                                new Paint(Paint.FILTER_BITMAP_FLAG));
+                    } finally { intermediate.recycle(); }
+                } else {
+                    copy.setBounds(0, 0, w, h);
+                    copy.draw(new Canvas(full));
+                }
+            }
             finally { if (copy == d) copy.setBounds(originalBounds); }
             int[] px = new int[w * h]; full.getPixels(px, 0, w, 0, 0, w, h);
             int minX = w, minY = h, maxX = -1, maxY = -1;
@@ -2662,12 +2747,112 @@ public final class Home extends Activity {
         }
     }
 
+    private static final java.util.concurrent.ExecutorService LOGOS =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final LruCache<Bitmap,Bitmap> logos = new LruCache<Bitmap,Bitmap>(8192) {
+        protected int sizeOf(Bitmap k, Bitmap v) { return 1 + (k.getByteCount()+v.getByteCount())/1024; }
+    };
+
+    // Fire TV distributes different artwork from the generic Android TV banners.
+    // Only adjust the monochrome mask. Keep the branded bitmap intact for focus.
+    private static Bitmap separateLogo(Bitmap src, String pkg) {
+        int w=src.getWidth(), h=src.getHeight(), n=w*h;
+        int[] pixels=new int[n], mask=new int[n];
+        src.getPixels(pixels,0,w,0,0,w,h);
+        boolean whiteInk = "in.startv.hotstar".equals(pkg) || "com.zee5.amazon".equals(pkg);
+        boolean folder = "com.lonelycatgames.Xplore".equals(pkg);
+        boolean badge = "com.onemainstream.sonyliv.android".equals(pkg);
+        boolean layered = badge || "com.stremio.one".equals(pkg) || "com.nuvio.tv".equals(pkg);
+        // Check the actual background so a new X-plore banner can use normal extraction.
+        int edge = pixels[(h/2)*w];
+        folder &= Color.blue(edge) - Color.red(edge) > 50 && Color.green(edge) > Color.red(edge);
+        whiteInk &= Math.min(Color.red(edge), Math.min(Color.green(edge),Color.blue(edge))) < 110;
+        int area = 0, rimInk = 0, rimSize = 0;
+        int span = Math.max(1, w - 1);
+        int margin = Math.max(1, Math.min(w,h) / 24);
+        for (int y = 0; y < h; y++) {
+            int row = y*w;
+            int left = pixels[row], right = pixels[row+w-1];
+            float r = Color.red(left), g = Color.green(left), b = Color.blue(left);
+            float dr = (Color.red(right)-r)/span;
+            float dg = (Color.green(right)-g)/span;
+            float db = (Color.blue(right)-b)/span;
+            for (int x = 0; x < w; x++, r += dr, g += dg, b += db) {
+                int c = pixels[row+x];
+                float diff = Math.max(Math.abs(Color.red(c)-r),
+                        Math.max(Math.abs(Color.green(c)-g), Math.abs(Color.blue(c)-b)));
+                int alpha = Math.min(255, Math.max(0, Math.round((diff-12)*5)));
+                int tone = 255;
+                if (whiteInk) {
+                    // Saturated gradients and corner highlights do not share the
+                    // high neutral floor of the white text and metallic star.
+                    int floor = Math.min(Color.red(c), Math.min(Color.green(c), Color.blue(c)));
+                    alpha = Math.max(0, Math.min(255, (floor-129)*4));
+                } else if (folder) {
+                    // Key out the cyan field, retaining the red X, black text,
+                    // and the internal tools on the grey folder.
+                    int cyan = Math.min(Color.green(c), Color.blue(c)) - Color.red(c);
+                    alpha = Math.max(0, Math.min(255, (49-cyan)*7));
+                    if (x < w*.34f) tone = Math.min(255, 42 + (Color.red(c)*3+Color.green(c)*6+Color.blue(c))/10);
+                } else if (layered) {
+                    // A binary silhouette erases white-on-colour details such
+                    // as the play triangle and the lettering within the badge.
+                    int light = (Color.red(c)*3 + Color.green(c)*6 + Color.blue(c))/10;
+                    tone = Math.min(255, Math.round(light*1.12f) + (badge ? 4 : 12));
+                    alpha = Math.min(255, Math.max(0, Math.round((diff-27)*4)));
+                }
+                if (alpha > 128) area++;
+                // Check the inner rim, since the endpoints fit the model by definition.
+                if (x < margin || x >= w-margin || y < margin || y >= h-margin) {
+                    rimSize++;
+                    if (alpha > 128) rimInk++;
+                }
+                mask[row+x] = Color.argb(alpha,tone,tone,tone);
+            }
+        }
+        if (area < n*.012 || area > n*.49 || rimInk > rimSize*.35) {
+            for (int i=0;i<n;i++) {
+                int c=pixels[i];
+                int gray=(Color.red(c)*3+Color.green(c)*6+Color.blue(c))/10;
+                mask[i]=Color.argb(90+gray*165/255,gray,gray,gray);
+            }
+        } else {
+            // Small contrast outline keeps light marks visible on bright photos.
+            int d=Math.max(1,w/150);
+            for (int y=d;y<h-d;y++) for(int x=d;x<w-d;x++) {
+                int i=y*w+x;
+                if (Color.alpha(mask[i])<32 && (Color.alpha(mask[i-d])>180 ||
+                        Color.alpha(mask[i+d])>180 || Color.alpha(mask[i-w*d])>180 ||
+                        Color.alpha(mask[i+w*d])>180)) mask[i]=0x90000000;
+            }
+        }
+        return Bitmap.createBitmap(mask,w,h,Bitmap.Config.ARGB_8888);
+    }
+
     private final class RoundedTileArtView extends View {
         private final AppItem item;
         private final float radius;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
         private final RectF bounds = new RectF();
         private int brightness = 255;
+
+        private final Paint logo = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Paint pane = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private Bitmap source;
+        private android.animation.ValueAnimator fade;
+        private float reveal;
+        private boolean highlighted;
+
+        void focusLogo(boolean focused) {
+            highlighted = focused;
+            invalidate();
+            if (iconStyle != 1) return;
+            if (fade != null) fade.cancel();
+            fade = android.animation.ValueAnimator.ofFloat(reveal, focused ? 1f : 0f);
+            fade.setDuration(170);
+            fade.addUpdateListener(a -> { reveal=(Float)a.getAnimatedValue(); invalidate(); });
+            fade.start();
+        }
 
         RoundedTileArtView(AppItem item, float radius) {
             super(Home.this);
@@ -2686,6 +2871,31 @@ public final class Home extends Activity {
             matrix.setScale(w / (float) bitmap.getWidth(), h / (float) bitmap.getHeight());
             shader.setLocalMatrix(matrix);
             paint.setShader(shader);
+            source = bitmap;
+            logo.setShader(null);
+            Bitmap ready = logos.get(bitmap);
+            if (ready != null) bindLogo(ready, matrix);
+            else LOGOS.execute(() -> {
+                Bitmap result = logos.get(bitmap);
+                if (result == null) logos.put(bitmap, result = separateLogo(bitmap, item.pkg));
+                final Bitmap processed = result;
+                mainHandler.post(() -> { if (source == bitmap) bindLogo(processed, matrix); });
+            });
+        }
+
+        private void bindLogo(Bitmap processed, Matrix matrix) {
+            BitmapShader shader = new BitmapShader(processed, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+            shader.setLocalMatrix(matrix);
+            logo.setShader(shader);
+            tint();
+            invalidate();
+        }
+
+        private void tint() {
+            int c = iconStyle == 2 ? luminous : Color.WHITE;
+            int level = 255 - (255-brightness)/3;
+            logo.setColorFilter(new LightingColorFilter(Color.rgb(Color.red(c)*level/255,
+                    Color.green(c)*level/255,Color.blue(c)*level/255),0));
         }
 
         void setDim(float dim) {
@@ -2693,6 +2903,7 @@ public final class Home extends Activity {
             if (next == brightness) return;
             brightness = next;
             paint.setColorFilter(tileBrightnessFilter(brightness));
+            tint();
             invalidate();
         }
 
@@ -2700,7 +2911,26 @@ public final class Home extends Activity {
             super.onDraw(canvas);
             if (paint.getShader() == null) return;
             float corner = Math.min(radius, Math.min(bounds.width(), bounds.height()) * .5f);
-            canvas.drawRoundRect(bounds, corner, corner, paint);
+            pane.setStyle(Paint.Style.FILL);
+            pane.setColor(glassBase);
+            pane.setAlpha(Math.round(2.55f*(100-transparency)));
+            canvas.drawRoundRect(bounds, corner, corner, pane);
+            if (logo.getShader()!=null) canvas.drawRoundRect(bounds, corner, corner, logo);
+            if (reveal>0) {
+                paint.setAlpha(Math.round(255*reveal));
+                canvas.drawRoundRect(bounds, corner, corner, paint);
+            }
+            pane.setStyle(Paint.Style.STROKE);
+            if (highlighted && iconStyle == 2) {
+                pane.setStrokeWidth(dpF(9f));
+                pane.setColor(accent);
+                pane.setAlpha(52);
+                canvas.drawRoundRect(bounds, corner, corner, pane);
+            }
+            pane.setStrokeWidth(dpF(highlighted ? 3.4f : 1.6f));
+            pane.setColor(accent);
+            pane.setAlpha(highlighted ? 215 : iconStyle==2 ? 160 : 65);
+            canvas.drawRoundRect(bounds, corner, corner, pane);
         }
     }
 
@@ -2742,17 +2972,30 @@ public final class Home extends Activity {
         openFireSettings();
     }
 
-    /** Opens Fire TV's Remotes & Bluetooth Devices screen rather than Android's generic Bluetooth page. */
     private void openRemoteBluetoothSettings() {
-        Intent fireTvIntent = new Intent("com.amazon.device.settings.action.HURLEY")
-                .setPackage("com.amazon.tv.settings.v2")
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        if (fireTvIntent.resolveActivity(getPackageManager()) != null) {
-            try { startActivity(fireTvIntent); return; }
-            catch (ActivityNotFoundException | SecurityException ignored) { }
+        // Some Fire OS builds map HURLEY to the remote setup wizard.
+        String pkg = "com.amazon.tv.settings.v2";
+        String controllers = pkg + ".tv.controllers_bluetooth_devices.";
+        Intent[] routes = {
+            new Intent().setClassName(pkg, controllers + "OtherBluetoothDevicesActivity"),
+            new Intent(Settings.ACTION_BLUETOOTH_SETTINGS).setPackage(pkg),
+            new Intent().setClassName(pkg, controllers + "ControllersAndBluetoothActivity"),
+            new Intent("android.settings.CONTROLLERS_SETTINGS"),
+            new Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
+        };
+        for (Intent route : routes) {
+            try {
+                ComponentName target = route.resolveActivity(getPackageManager());
+                if (target == null) continue;
+                String name = target.getClassName().toLowerCase(java.util.Locale.US);
+                if (name.contains("pair") || name.contains("hurley") || name.contains("addaccessory")
+                        || name.contains("remotecontrol") || name.contains("wizard")) continue;
+                startActivity(route.setComponent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return;
+            } catch (ActivityNotFoundException | SecurityException ignored) { }
         }
-        if (openFireTvSettingsActivity(new String[] { "controllers_bluetooth_devices", "controllersandbluetooth" })) return;
-        openSystemSettings(new String[] { Settings.ACTION_BLUETOOTH_SETTINGS }, new String[] { "bluetooth", "controller" });
+        // Stock Android TV API 25 may expose only AddAccessory, which starts pairing.
+        openFireSettings();
     }
 
     /** Finds a Fire TV Settings screen by name (Fire OS has no public action for these) and opens it. */
@@ -3022,12 +3265,15 @@ public final class Home extends Activity {
             wallpaperLoadingKey = null;
             wallpaperRenderKey = BUILTIN;
             wallpaperView.setImageResource(R.drawable.doom);
+            updatePalette(BUILTIN);
             return;
         }
         if (renderKey.equals(wallpaperRenderKey) && wallpaperView.getDrawable() != null && wallpaperLoadingKey == null) return;
         if (renderKey.equals(wallpaperLoadingKey)) return;
         final int generation = ++wallpaperImageGeneration;
         wallpaperLoadingKey = renderKey;
+        final int targetWidth = Math.min(3840, getResources().getDisplayMetrics().widthPixels);
+        final int targetHeight = Math.min(2160, getResources().getDisplayMetrics().heightPixels);
         final String requestedKey = renderKey;
         WALLPAPER_IMAGE_EXECUTOR.execute(() -> {
             Bitmap preview = decodeImage(chosen, 640, 360);
@@ -3038,8 +3284,9 @@ public final class Home extends Activity {
                     return;
                 }
                 wallpaperView.setImageBitmap(preview);
+                updatePalette(requestedKey);
             });
-            Bitmap selected = decodeImage(chosen, 1920, 1080);
+            Bitmap selected = decodeImage(chosen, targetWidth, targetHeight);
             mainHandler.post(() -> {
                 if (generation != wallpaperImageGeneration || wallpaperView == null) {
                     if (selected != null && !selected.isRecycled()) selected.recycle();
@@ -3052,10 +3299,12 @@ public final class Home extends Activity {
                     } else {
                         wallpaperRenderKey = BUILTIN;
                         wallpaperView.setImageResource(R.drawable.doom);
+                        updatePalette(BUILTIN);
                     }
                 } else {
                     wallpaperRenderKey = requestedKey;
                     wallpaperView.setImageBitmap(selected);
+                    updatePalette(requestedKey);
                 }
             });
         });
@@ -3082,6 +3331,9 @@ public final class Home extends Activity {
         options.inSampleSize = 1;
         while (options.outWidth / (options.inSampleSize * 2) >= targetWidth
                 && options.outHeight / (options.inSampleSize * 2) >= targetHeight) options.inSampleSize *= 2;
+        // Bound decoded memory even for panoramas and high-resolution uploads.
+        while ((long)(options.outWidth / options.inSampleSize) * (options.outHeight / options.inSampleSize)
+                > 3840L * 2160L) options.inSampleSize *= 2;
         options.inJustDecodeBounds = false;
         return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
     }
@@ -3718,6 +3970,7 @@ public final class Home extends Activity {
             idle.setCornerRadius(radius); activeBg.setCornerRadius(radius); focusedBg.setCornerRadius(radius); sheen.setCornerRadius(radius);
             setBackground(idle); setElevation(dp(4));
             setOnFocusChangeListener((v, hasFocus) -> {
+                if (roundedTileArt != null) roundedTileArt.focusLogo(hasFocus);
                 focused = hasFocus; setBackground(appTile ? null : floatingStyle
                         ? (active ? blueActive : blueIdle)
                         : (focused ? focusedBg : active ? activeBg : idle));
