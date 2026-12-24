@@ -98,11 +98,6 @@ public final class Home extends Activity {
     private static final int[] DEFAULT_GLASS = {45, 50, 75};
     private int iconStyle, transparency;
     private int accent = 0xff86caff, glassBase, luminous;
-    private static final class WallpaperPalette {
-        final int tint, shade;
-        WallpaperPalette(int tint, int shade) { this.tint = tint; this.shade = shade; }
-    }
-    private final LruCache<String,WallpaperPalette> palettes = new LruCache<>(16);
     private static final String BUILTIN = "builtin";
     private static final String NO_WALLPAPER = "__none__";
     private static final String BUILTIN_WALLPAPER_DELETED_KEY = "builtin_wallpaper_deleted";
@@ -122,7 +117,7 @@ public final class Home extends Activity {
     private static final ExecutorService WALLPAPER_IMAGE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "liquid-wallpaper-image"); t.setDaemon(true); return t;
     });
-    private static final ExecutorService WALLPAPER_THUMB_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+    private static final ExecutorService WALLPAPER_THUMB_EXECUTOR = Executors.newFixedThreadPool(2,r -> {
         Thread t = new Thread(r, "liquid-wallpaper-thumbnails"); t.setDaemon(true); return t;
     });
     private static final LruCache<String, Bitmap> WALLPAPER_THUMB_CACHE = new LruCache<String, Bitmap>(4096) {
@@ -202,7 +197,7 @@ public final class Home extends Activity {
     // ---- Motion design system: one set of durations and curves used by every animation ----
     private static final long MOTION_FOCUS_IN_MS = 140L, MOTION_FOCUS_OUT_MS = 110L;   // tile / button focus
     private static final long MOTION_APP_TILE_FOCUS_IN_MS = 90L, MOTION_APP_TILE_FOCUS_OUT_MS = 70L;
-    private static final long SPOTLIGHT_MS = 240L;
+    private static final long SPOTLIGHT_MS = 165L;
     private static final long NAV_SPOTLIGHT_MS = 280L;
     private static final float COUNTERFLOW_LIFT_DP = 10f;
     private static final float COUNTERFLOW_DIP_DP = 5f;
@@ -285,6 +280,7 @@ public final class Home extends Activity {
         }
         loadApps();
         buildShell();
+        mainHandler.postDelayed(this::warmBrowse,1800);
         showPage(getIntent().getStringExtra("page"));
         registerPackageChangeReceiver();
         if (!prefs.getBoolean(NAME_SETUP_COMPLETE, false) && !prefs.contains(DISPLAY_NAME_KEY)) {
@@ -297,6 +293,7 @@ public final class Home extends Activity {
         super.onResume();
         boolean returning = homeHasPaused;
         homeHasPaused = false;
+        resumeSlides(returning);
         // Keep the existing view tree intact while the OS uninstall confirmation is open.
         // The activity result refreshes it and restores focus when the system flow returns.
         if (pendingUninstallPackage != null) return;
@@ -312,6 +309,7 @@ public final class Home extends Activity {
 
     @Override protected void onPause() {
         homeHasPaused = true;
+        awayAt=nowSlide();mainHandler.removeCallbacks(slideTick);finishSlide();
         if (homeGreetingView != null) homeGreetingView.finishFocusReveal();
         super.onPause();
     }
@@ -356,13 +354,21 @@ public final class Home extends Activity {
             else renderSearchResults(currentSearchResults, currentQuery, searchResultsHost);
             return;
         }
-        if ("background".equals(page)) showPage("settings");
+        if ("search".equals(page) && searchField!=null && searchField.length()>0) {
+            searchField.setText(""); searchField.requestFocus(); return;
+        }
+        if ("search".equals(page) && discLive) {discLive=false; showPage("search"); return;}
+        if ("background".equals(page)) {
+            showPage("settings");
+            pageHost.post(()->{if("settings".equals(page)){if(backgroundAction!=null)backgroundAction.requestFocus();photoSettings(0);}});
+        }
         else if ("search-detail".equals(page)) showPage("search");
         else if (!"home".equals(page)) showPage("home");
         else showPage("home");
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        lastInput=nowSlide();if(photoFade!=null)finishSlide();
         if (consumeMoveBackUp && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
             if (event.getAction() == KeyEvent.ACTION_UP) consumeMoveBackUp = false;
             return true;
@@ -674,6 +680,18 @@ public final class Home extends Activity {
             }
         }
         final int selectedIndex = selected == null ? -1 : group.indexOf(selected);
+        if(selected!=null && selected.roundedTileArt!=null && selected.spotlightTarget!=1){
+            int direction=0;
+            for(int prev=0;prev<group.size();prev++){
+                if(group.get(prev).spotlightTarget!=1)continue;
+                int delta=selectedIndex-prev;
+                if(allApps && Math.abs(delta)==HOME_APPS_COLUMNS)direction=delta>0?2:-2;
+                else if(Math.abs(delta)==1 && (!allApps || prev/HOME_APPS_COLUMNS==selectedIndex/HOME_APPS_COLUMNS))
+                    direction=delta;
+                break;
+            }
+            selected.roundedTileArt.sweepDirection=direction;
+        }
         final boolean orbitGroup = group == homeFavoriteCards || allApps;
         for (int i = 0; i < group.size(); i++) {
             GlassCard card = group.get(i);
@@ -772,6 +790,7 @@ public final class Home extends Activity {
             ViewTreeObserver observer = root.getViewTreeObserver();
             if (observer.isAlive()) observer.removeOnGlobalLayoutListener(imeLayoutListener);
         }
+        mainHandler.removeCallbacks(slideTick);finishSlide();
         super.onDestroy();
     }
 
@@ -1022,6 +1041,7 @@ public final class Home extends Activity {
         disablePlatformFocusHighlight(floatingNav);
         floatingNav.setClipChildren(false); floatingNav.setClipToPadding(false);
         floatingNav.setPadding(0, dp(8), 0, dp(8));
+        addFloatingButton("Search", "search", NavGlyph.SEARCH);
         addFloatingButton("Wi-Fi", "wifi", NavGlyph.WIFI);
         addFloatingButton("Bluetooth Devices", "bluetooth", NavGlyph.BLUETOOTH);
         addFloatingButton("Settings", "settings", NavGlyph.SETTINGS);
@@ -1086,6 +1106,12 @@ public final class Home extends Activity {
     private void showPage(String requested) {
         if (requested == null || !Arrays.asList("home", "apps", "search", "settings", "background").contains(requested)) requested = "home";
         if (!"home".equals(requested)) applyWallpaperMotion(0f);
+        if (!"search".equals(requested)) {
+            discLive=false;
+            searchGeneration++;
+            searchDetailGeneration++;
+            if(searchPending!=null) mainHandler.removeCallbacks(searchPending);
+        }
         if (!"search".equals(requested)) hideSearchKeyboard();
         else { searchKeyboardSuppressed = false; searchKeyboardOpenRequested = false; }
         getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
@@ -1097,7 +1123,9 @@ public final class Home extends Activity {
         final boolean pageChanged = !requested.equals(page);
         final boolean enterHome = "home".equals(requested) && (pageChanged || pageHost.getChildCount() == 0);
         clearGalleryPreview();
-        page = requested; pageHost.removeAllViews(); searchField = null;
+        releaseShelf();
+        themedPanels.clear();themeMeter=null;backgroundAction=null;
+        page = requested; updateSettingsBlur();pageHost.removeAllViews(); searchField = null;
         if (indexOfCard(navButtons, getCurrentFocus()) < 0) updateSpotlightGroup(navButtons, null);
         if (floatingNav != null) {
             floatingNav.animate().cancel();
@@ -1125,7 +1153,7 @@ public final class Home extends Activity {
                     : "home".equals(page) && !homeFavoriteCards.isEmpty() ? homeFavoriteCards.get(0)
                     : "background".equals(page) && galleryInitialFocus != null ? galleryInitialFocus : firstFocusable(pageHost);
             if (v != null) v.requestFocus();
-            if ("search".equals(page) && searchField != null) showSearchKeyboard();
+            // Only show the TV keyboard when the search field is selected with OK.
         });
     }
 
@@ -1214,7 +1242,7 @@ public final class Home extends Activity {
         bindMainRowHorizontalFocus();
         bindNavToScroll(homeScroll);
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(MATCH,
-                favoriteRowTileHeight + tileLabelBlock() + dp(16)); rowLp.topMargin = dp(206);
+                favoriteRowTileHeight + tileLabelBlock() + dp(16)); rowLp.topMargin = dp(206) + dp(23); rowLp.bottomMargin = -dp(23);
         content.addView(strip, rowLp);
 
         homeAllAppsSection = new FrameLayout(this) {
@@ -1794,9 +1822,1068 @@ public final class Home extends Activity {
         column.addView(scroll, scrollLp); pageHost.addView(column, new LinearLayout.LayoutParams(MATCH, MATCH));
     }
 
+    // Liquid Home discovery preview v1. India streaming catalogue.
+    private static final String[][] DISC_OPTIONS = {
+        {"7 days", "30 days"},
+        {"All types", "Movies", "Series"},
+        {"All platforms", "Netflix", "Prime Video", "ZEE5", "Apple TV", "JioHotstar", "Sony LIV"},
+        {"All languages", "English", "Hindi", "Marathi", "Tamil", "Telugu"}
+    };
+    private static final String[] DISC_LABELS = {"Period", "Content", "Platform", "Language"};
+    private final int[] discChoice = {0,0,0,0};
+    private final TextView[] discFilters = new TextView[4];
+    private boolean discLive;
+    private boolean titleSearchActive;
+    private android.widget.PopupWindow discoveryFilterPopup;
+    // Poster shelf uses the focused title as its heading.
+    private static final String[] LANGS={"","en","hi","mr","ta","te"};
+    private static final class DiscTitle {
+        String name,key,story,poster,back,language,year,originalName,originalLanguage;
+        final String[] logos=new String[7];
+        int type,mask,id,apiRank;
+        boolean recentRelease,availabilityChecked=true;
+        DiscTitle(org.json.JSONObject o,int t,int m,boolean recent){
+            type=t;mask=m;recentRelease=recent;
+            id=o.optInt("id");key="lh_hidden_"+t+"_"+id;
+            name=o.optString(t==1?"title":"name","");
+            originalName=o.optString(t==1?"original_title":"original_name",name);
+            originalLanguage=o.optString("original_language","");
+            story=o.optString("overview","");
+            poster=o.optString("poster_path","");back=o.optString("backdrop_path","");
+            String date=o.optString(t==1?"release_date":"first_air_date","");
+            year=date.length()>=4?date.substring(0,4):"";
+            language=new Locale(o.optString("original_language","")).getDisplayLanguage(Locale.ENGLISH);
+        }
+        String platforms(){
+            String s="";
+            for(int i=1;i<=6;i++)if((mask&(1<<i))!=0)s+=(s.isEmpty()?"":" / ")+DISC_OPTIONS[2][i];
+            return s;
+        }
+        String availability(){
+            if(mask!=0)return platforms();
+            return availabilityChecked?"No supported service listed in India":"Availability not confirmed";
+        }
+        String info(){return availability()+"  \u00b7  "+year+"  \u00b7  "+(type==1?"Movie":"Series")+"  \u00b7  "+language;}
+    }
+    private static int service(String name){
+        String s=name.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]","");
+        if(s.startsWith("netflix"))return 1;
+        if(s.contains("primevideo"))return 2;
+        if(s.equals("zee5"))return 3;
+        if(s.startsWith("appletv"))return 4;
+        if(s.contains("hotstar"))return 5;
+        if(s.equals("sonyliv"))return 6;
+        return 0;
+    }
+    private static org.json.JSONObject apiShelf(String token,String path)throws Exception{
+        java.net.HttpURLConnection c=(java.net.HttpURLConnection)new java.net.URL("https://api.themoviedb.org/3/"+path).openConnection();
+        c.setInstanceFollowRedirects(false);c.setConnectTimeout(6000);c.setReadTimeout(9000);
+        c.setRequestProperty("Authorization","Bearer "+token);
+        try{
+            int status=c.getResponseCode();
+            if(status!=200)throw new java.io.IOException("TMDB HTTP "+status);
+            try(java.io.BufferedReader r=new java.io.BufferedReader(new java.io.InputStreamReader(c.getInputStream(),"UTF-8"))){
+                StringBuilder b=new StringBuilder();String l;
+                while((l=r.readLine())!=null)b.append(l);
+                return new org.json.JSONObject(b.toString());
+            }
+        }finally{c.disconnect();}
+    }
+    private volatile int shelfRequest;
+    private static final ExecutorService FEEDS=java.util.concurrent.Executors.newFixedThreadPool(3);
+    private List<DiscTitle> cachedTitles;
+    private String cachedFilter="";
+    private long cachedAt;
+    // A title match is independent of its current regional streaming availability.
+    private static final ExecutorService TITLE_PROVIDERS=java.util.concurrent.Executors.newFixedThreadPool(4);
+    private static final class TitleAvailability {
+        int mask;
+        final String[] logos=new String[7];
+    }
+    private static String titleQueryKey(String value){
+        return value.toLowerCase(Locale.ROOT).replaceAll("[^\\p{L}\\p{N}]+"," ").trim();
+    }
+    private static int titleRelevance(DiscTitle d,String query){
+        String name=titleQueryKey(d.name),original=titleQueryKey(d.originalName);
+        if(name.equals(query)||name.equals("the "+query)||original.equals(query)||original.equals("the "+query))return 0;
+        if(name.startsWith(query+" ")||name.startsWith("the "+query+" ")||original.startsWith(query+" "))return 1;
+        return 2;
+    }
+    private TitleAvailability findTitleProviders(String token,DiscTitle d,int request)throws Exception{
+        if(request!=shelfRequest||Thread.currentThread().isInterrupted())return null;
+        String kind=d.type==1?"movie":"tv";
+        org.json.JSONObject response=apiShelf(token,kind+"/"+d.id+"/watch/providers");
+        org.json.JSONObject results=response.optJSONObject("results");
+        if(results==null)throw new java.io.IOException("Invalid provider response");
+        TitleAvailability info=new TitleAvailability();
+        org.json.JSONObject india=results.optJSONObject("IN");
+        if(india!=null){
+            for(String mode:new String[]{"flatrate","free","ads"}){
+                org.json.JSONArray available=india.optJSONArray(mode);
+                if(available==null)continue;
+                for(int j=0;j<available.length();j++){
+                    org.json.JSONObject provider=available.getJSONObject(j);
+                    int p=service(provider.optString("provider_name"));
+                    if(p>0){
+                        info.mask|=1<<p;
+                        info.logos[p]=provider.optString("logo_path","");
+                    }
+                }
+            }
+        }
+        return info;
+    }
+    private List<DiscTitle> fetchTitleSearch(String token,String q,int request)throws Exception{
+        List<DiscTitle> titles=new ArrayList<>();
+        java.util.HashSet<String> seen=new java.util.HashSet<>();
+        String encoded=java.net.URLEncoder.encode(q,"UTF-8");
+        Exception searchError=null;
+        int successful=0;
+        // Query both catalogues, including original-language titles and older releases.
+        for(int t=1;t<=2;t++){
+            if(request!=shelfRequest)return new ArrayList<>();
+            String kind=t==1?"movie":"tv";
+            try{
+                org.json.JSONArray results=apiShelf(token,"search/"+kind+"?include_adult=false&query="+encoded).getJSONArray("results");
+                successful++;
+                for(int i=0;i<results.length();i++){
+                    DiscTitle d=new DiscTitle(results.getJSONObject(i),t,0,false);
+                    if(d.id<=0||d.name.trim().isEmpty()||!seen.add(d.key))continue;
+                    d.availabilityChecked=false;d.apiRank=i;
+                    titles.add(d);
+                }
+            }catch(Exception error){searchError=error;}
+        }
+        if(successful==0){
+            if(searchError!=null)throw searchError;
+            throw new java.io.IOException("Title search failed");
+        }
+        if(request!=shelfRequest)return new ArrayList<>();
+        final String needle=titleQueryKey(q);
+        Collections.sort(titles,(a,b)->{
+            int cmp=Integer.compare(titleRelevance(a,needle),titleRelevance(b,needle));
+            if(cmp!=0)return cmp;
+            return Integer.compare(a.apiRank,b.apiRank);
+        });
+        // Availability lookup is bounded and best effort. Every matching title is retained,
+        // including titles with no provider record.
+        List<DiscTitle> checked=new ArrayList<>(titles.subList(0,Math.min(24,titles.size())));
+        List<java.util.concurrent.Callable<TitleAvailability>> tasks=new ArrayList<>();
+        for(DiscTitle d:checked)tasks.add(()->findTitleProviders(token,d,request));
+        if(!tasks.isEmpty()){
+            List<java.util.concurrent.Future<TitleAvailability>> results=TITLE_PROVIDERS.invokeAll(tasks,8,java.util.concurrent.TimeUnit.SECONDS);
+            for(int i=0;i<results.size();i++){
+                if(request!=shelfRequest)return new ArrayList<>();
+                try{
+                    TitleAvailability info=results.get(i).get();
+                    if(info!=null){
+                        DiscTitle d=checked.get(i);d.mask=info.mask;d.availabilityChecked=true;
+                        System.arraycopy(info.logos,0,d.logos,0,7);
+                    }
+                }catch(java.util.concurrent.ExecutionException|java.util.concurrent.CancellationException ignored){
+                    // Keep the title. An unsuccessful provider lookup is not a failed search.
+                }
+            }
+        }
+        Collections.sort(titles,(a,b)->{
+            int cmp=Integer.compare(titleRelevance(a,needle),titleRelevance(b,needle));
+            if(cmp!=0)return cmp;
+            cmp=Boolean.compare(b.mask!=0,a.mask!=0);
+            return cmp!=0?cmp:Integer.compare(a.apiRank,b.apiRank);
+        });
+        return titles;
+    }
+    private static final ExecutorService BROWSE_POOL=Executors.newFixedThreadPool(4);
+    private final LruCache<String,List<DiscTitle>> browsed=new LruCache<>(6);
+    private final LruCache<String,Long> browseTime=new LruCache<>(6);
+    private final HashSet<String> warming=new HashSet<>();
+    private void loadBrowse(String key,String token,int[] filters){
+        if(!warming.add(key))return;
+        FEEDS.execute(()->{
+            List<DiscTitle> data=null;
+            try{data=fetchShelf(token,"",filters,-1);}catch(Exception ignored){}
+            final List<DiscTitle> ready=data;
+            mainHandler.post(()->{
+                warming.remove(key);
+                if(isFinishing()||isDestroyed())return;
+                if(ready!=null){browsed.put(key,ready);browseTime.put(key,nowSlide());}
+                if(!"search".equals(page)||discLive||searchField==null||searchField.length()!=0||
+                    !Arrays.equals(filters,discChoice)||searchResultsHost==null||!key.equals(waitingBrowse))return;
+                waitingBrowse=null;
+                LinearLayout host=searchResultsHost;host.removeAllViews();
+                if(ready!=null)displayShelf(host,"",ready);
+                else{
+                    addAction(host,"Retry","Unable to load recommendations",">",()->renderSearch(host,""));
+                    addAction(host,"Change TMDB token","API Read Access Token",">",this::promptForTmdbToken);
+                }
+            });
+        });
+    }
+    private String waitingBrowse;
+    private void warmBrowse(){
+        if(isFinishing()||isDestroyed()||homeHasPaused||!"home".equals(page))return;
+        int[] f=new int[4];
+        for(int i=0;i<4;i++)f[i]=Math.max(0,Math.min(DISC_OPTIONS[i].length-1,prefs.getInt("discovery_filter_"+i,0)));
+        String key="browse:"+Arrays.toString(f);
+        String token=TmdbKeyStore.load(this);
+        if(token!=null&&!token.isEmpty()&&browsed.get(key)==null)loadBrowse(key,token,f);
+    }
+    private List<DiscTitle> fetchShelf(String token,String q,int[] f,int request)throws Exception{
+        if(!q.isEmpty())return fetchTitleSearch(token,q,request);
+        java.util.LinkedHashMap<String,DiscTitle> map=new java.util.LinkedHashMap<>();
+        java.util.Calendar cal=java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Asia/Kolkata"));
+        java.text.SimpleDateFormat fmt=new java.text.SimpleDateFormat("yyyy-MM-dd",Locale.US);
+        fmt.setTimeZone(cal.getTimeZone());
+        String end=fmt.format(cal.getTime());
+        cal.add(java.util.Calendar.DATE,-(f[0]==0?6:29));
+        String start=fmt.format(cal.getTime());
+        List<java.util.concurrent.Callable<List<DiscTitle>>> jobs=new ArrayList<>();
+        for(int t=1;t<=2;t++){
+            if(f[1]!=0&&f[1]!=t)continue;
+            String kind=t==1?"movie":"tv";
+            org.json.JSONArray providers=apiShelf(token,"watch/providers/"+kind+"?watch_region=IN").getJSONArray("results");
+            String[] ids={"","","","","","",""};String[] logos=new String[7];
+            for(int j=0;j<providers.length();j++){
+                org.json.JSONObject x=providers.getJSONObject(j);
+                int p=service(x.optString("provider_name"));
+                if(p>0){
+                    ids[p]+=(ids[p].isEmpty()?"":"%7C")+x.getInt("provider_id");
+                    if(logos[p]==null||!logos[p].startsWith("/"))logos[p]=x.optString("logo_path","");
+                }
+            }
+            for(int p=1;p<=6;p++){
+                if(ids[p].isEmpty()||(f[2]!=0&&f[2]!=p))continue;
+                String base="discover/"+kind+"?watch_region=IN&with_watch_providers="+ids[p]+"&with_watch_monetization_types=flatrate%7Cfree%7Cads&sort_by=popularity.desc&include_adult=false";
+                if(f[3]!=0)base+="&with_original_language="+LANGS[f[3]];
+                String date=t==1?"primary_release_date":"first_air_date";
+                for(int pass=0;pass<2;pass++){
+
+                    String path=base+"&"+date+".lte="+end+(pass==0?"&"+date+".gte="+start:"");
+                    final int kindId=t,provider=p;final boolean fresh=pass==0;
+                    jobs.add(()->{
+                        List<DiscTitle> batch=new ArrayList<>();
+                        org.json.JSONArray hits=apiShelf(token,path).getJSONArray("results");
+                        for(int i=0;i<Math.min(hits.length(),f[2]==0?3:8);i++){
+                            DiscTitle d=new DiscTitle(hits.getJSONObject(i),kindId,1<<provider,fresh);
+                            d.logos[provider]=logos[provider];batch.add(d);
+                        }
+                        return batch;
+                    });
+                }
+            }
+        }
+        int ok=0;
+        for(java.util.concurrent.Future<List<DiscTitle>> result:BROWSE_POOL.invokeAll(jobs,22,java.util.concurrent.TimeUnit.SECONDS)){
+            try{
+                List<DiscTitle> batch=result.get();ok++;
+                for(DiscTitle d:batch){
+                    DiscTitle old=map.get(d.key);
+                    if(old==null)map.put(d.key,d);
+                    else{
+                        old.mask|=d.mask;old.recentRelease|=d.recentRelease;
+                        for(int p=1;p<=6;p++)if(d.logos[p]!=null)old.logos[p]=d.logos[p];
+                    }
+                }
+            }catch(java.util.concurrent.ExecutionException|java.util.concurrent.CancellationException ignored){}
+        }
+        if(ok==0&&!jobs.isEmpty())throw new java.io.IOException();
+        List<DiscTitle> out=new ArrayList<>(map.values());
+        Collections.sort(out,(a,b)->Boolean.compare(b.recentRelease,a.recentRelease));
+        return out;
+    }
+    private void renderDiscovery(LinearLayout host,String q){
+        posterRows.clear();shelfName=null;shelfInfo=null;shelfStory=null;shelfScene=null;
+        syncDiscoveryFilters(!q.isEmpty());
+        int g=searchGeneration;shelfRequest=g;
+        String token=TmdbKeyStore.load(this);
+        if(token==null||token.isEmpty()){
+            addAction(host,"Set up TMDB","Add your API Read Access Token to load movies and series",">",this::promptForTmdbToken);
+            addTmdbCreditsFooter(host);return;
+        }
+        // A nonempty query always searches all years, types, languages and supported services.
+        int[] filters=q.isEmpty()?discChoice.clone():new int[4];
+        String key=q.isEmpty()?"browse:"+Arrays.toString(filters):"title:"+q.toLowerCase(Locale.ROOT);
+        waitingBrowse=null;
+        if(q.isEmpty()){
+            List<DiscTitle> data=browsed.get(key);Long time=browseTime.get(key);
+            if(data!=null)displayShelf(host,q,data);
+            else{waitingBrowse=key;addSearchPrompt(host,"Loading recommendations…");}
+            if(data==null||time==null||nowSlide()-time>900000)loadBrowse(key,token,filters);
+            return;
+        }
+        if(key.equals(cachedFilter)&&cachedTitles!=null&&android.os.SystemClock.elapsedRealtime()-cachedAt<900000){
+            displayShelf(host,q,cachedTitles);return;
+        }
+        addSearchPrompt(host,q.isEmpty()?"Checking streaming availability in India...":"Searching across streaming platforms...");
+        searchPending=()->FEEDS.execute(()->{
+            try{
+                List<DiscTitle> list=fetchShelf(token,q,filters,g);
+                mainHandler.post(()->{
+                    if(g!=searchGeneration||isFinishing())return;
+                    cachedTitles=list;cachedFilter=key;cachedAt=android.os.SystemClock.elapsedRealtime();
+                    host.removeAllViews();displayShelf(host,q,list);
+                });
+            }catch(Exception ex){
+                mainHandler.post(()->{
+                    if(g!=searchGeneration||isFinishing())return;
+                    host.removeAllViews();
+                    addAction(host,"Retry","Could not load TMDB. Check internet and token.",">",()->renderSearch(host,q));
+                    addAction(host,"Change TMDB token","API Read Access Token",">",this::promptForTmdbToken);
+                    addTmdbCreditsFooter(host);
+                });
+            }
+        });
+        mainHandler.postDelayed(searchPending,q.isEmpty()?10:550);
+    }
+
+    private TextView shelfName, shelfInfo, shelfStory;
+    private ImageView shelfScene;
+    private final List<List<View>> posterRows = new ArrayList<>();
+    private final TextView[][] shelfOptions = new TextView[4][];
+
+    private int shelfWidth() { return getResources().getDisplayMetrics().widthPixels; }
+    private int su(float n) { return Math.max(1,Math.round(n*shelfWidth()/960f)); }
+    private TextView shelfText(String s,float size,int ink,Typeface face) {
+        TextView t=text(s,size,ink,face);
+        t.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,size*shelfWidth()/960f);
+        t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        return t;
+    }
+    private void releaseShelf() {
+        titleSearchActive=false;
+        if(discoveryFilterPopup!=null){discoveryFilterPopup.dismiss();discoveryFilterPopup=null;}
+        posterRows.clear();
+        Arrays.fill(shelfOptions,null);
+        shelfRequest++;
+        Arrays.fill(discFilters,null);
+        shelfName=null; shelfInfo=null; shelfStory=null; shelfScene=null;
+    }
+    private void addRule(LinearLayout to,boolean vertical) {
+        View line=new View(this);
+        line.setBackgroundColor(vertical?0x52ffffff:0x2bffffff);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(vertical?1:MATCH,vertical?su(19):1);
+        if(vertical) lp.setMargins(su(6),0,su(6),0);
+        to.addView(line,lp);
+    }
+    private View.OnKeyListener headerDown(){
+        return (v,k,e)->{
+            if(k==KeyEvent.KEYCODE_DPAD_DOWN && e.getAction()==KeyEvent.ACTION_DOWN && !posterRows.isEmpty()){
+                hideSearchKeyboard();
+                return posterRows.get(0).get(0).requestFocus();
+            }
+            return false;
+        };
+    }
+    private void syncDiscoveryFilters(boolean searching){
+        titleSearchActive=searching;
+        if(searching&&discoveryFilterPopup!=null){
+            discoveryFilterPopup.dismiss();discoveryFilterPopup=null;
+        }
+        for(int group=0;group<shelfOptions.length;group++){
+            TextView[] options=shelfOptions[group];
+            if(options==null||options.length==0)continue;
+            int count=group==0?options.length:1;
+            for(int i=0;i<count;i++){
+                TextView option=options[i];
+                if(option==null)continue;
+                option.setEnabled(!searching);
+                option.setFocusable(!searching);
+                option.setClickable(!searching);
+                option.setAlpha(searching?.35f:1f);
+                tintOption(option,group==0&&discChoice[group]==i);
+            }
+        }
+    }
+    private void focusDiscoveryHeader(int group){
+        if(titleSearchActive||discFilters[group]==null||!discFilters[group].isEnabled()){
+            if(searchField!=null)searchField.requestFocus();
+        }else discFilters[group].requestFocus();
+    }
+    private void tintOption(TextView t,boolean selected) {
+        boolean on=t.hasFocus();
+        GradientDrawable d=round(on?0xfff3f4f7:selected?0xff30343c:0x10ffffff,su(18));
+
+        t.setTextColor(on?0xff101116:0xfff0f1f4);t.setBackground(d);
+    }
+    private void makeOptions(LinearLayout line,int group,float weight) {
+        LinearLayout band=new LinearLayout(this);band.setGravity(Gravity.CENTER_VERTICAL);
+        line.addView(band,new LinearLayout.LayoutParams(0,MATCH,weight));
+        String[] labels=DISC_OPTIONS[group];
+        shelfOptions[group]=new TextView[labels.length];
+        if(group!=0){
+            TextView button=shelfText(labels[discChoice[group]]+"  \u25be",12.5f,Color.WHITE,Typeface.DEFAULT_BOLD);
+            button.setGravity(Gravity.CENTER);button.setSingleLine(true);button.setFocusable(true);
+            button.setContentDescription(DISC_LABELS[group]+", "+labels[discChoice[group]]);
+            button.setOnFocusChangeListener((v,on)->tintOption(button,false));
+            disablePlatformFocusHighlight(button);
+            tintOption(button,false);button.setOnKeyListener(headerDown());
+            button.setOnClickListener(v->{
+                if(titleSearchActive)return;
+                hideSearchKeyboard();
+                int pad=su(9),rh=su(40),mw=su(213);
+                FrameLayout panel=new FrameLayout(this);
+                panel.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    new int[]{0xfc292c34,0xfc14161d}));
+                ((GradientDrawable)panel.getBackground()).setCornerRadius(su(19));
+                panel.setClipToOutline(true);
+                View highlight=new View(this);
+                highlight.setBackground(round(0x35ffffff,su(12)));
+                FrameLayout.LayoutParams hp=new FrameLayout.LayoutParams(MATCH,rh);
+                hp.leftMargin=hp.rightMargin=pad;hp.topMargin=pad;
+                panel.addView(highlight,hp);
+                highlight.setTranslationY(rh*discChoice[group]);
+                LinearLayout menu=new LinearLayout(this);menu.setOrientation(LinearLayout.VERTICAL);
+                menu.setPadding(pad,pad,pad,pad);panel.addView(menu,new FrameLayout.LayoutParams(MATCH,WRAP));
+                android.widget.PopupWindow pop=new android.widget.PopupWindow(panel,mw,rh*labels.length+2*pad,true);
+                discoveryFilterPopup=pop;
+                pop.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+                pop.setOutsideTouchable(true);pop.setElevation(su(14));pop.setAnimationStyle(0);
+                android.view.animation.DecelerateInterpolator ease=new android.view.animation.DecelerateInterpolator(1.6f);
+                for(int j=0;j<labels.length;j++){
+                    final int idx=j;
+                    TextView row=shelfText(labels[j],15,Color.WHITE,Typeface.create("sans-serif-medium",0));
+                    row.setGravity(Gravity.CENTER_VERTICAL|Gravity.LEFT);row.setFocusable(true);
+                    row.setBackground(null);disablePlatformFocusHighlight(row);row.setSingleLine(true);
+                    row.setPadding(su(14),0,su(13),0);row.setAlpha(.76f);
+                    if(j==discChoice[group]){
+                        android.graphics.drawable.Drawable mark=new android.graphics.drawable.Drawable(){
+                            final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
+                            public void draw(Canvas c){
+                                ink.setColor(luminous);ink.setStrokeWidth(su(2));ink.setStrokeCap(Paint.Cap.ROUND);
+                                float w=getBounds().width(),h=getBounds().height();
+                                c.drawLine(w*.12f,h*.52f,w*.39f,h*.78f,ink);
+                                c.drawLine(w*.39f,h*.78f,w*.9f,h*.22f,ink);
+                            }
+                            public void setAlpha(int n){ink.setAlpha(n);}
+                            public void setColorFilter(android.graphics.ColorFilter f){ink.setColorFilter(f);}
+                            public int getOpacity(){return android.graphics.PixelFormat.TRANSLUCENT;}
+                        };
+                        mark.setBounds(0,0,su(15),su(15));row.setCompoundDrawables(null,null,mark,null);
+                        row.setContentDescription(labels[j]+", selected");
+                    }
+                    row.setOnFocusChangeListener((w,on)->{
+                        if(on)highlight.animate().translationY(rh*idx).setDuration(165).setInterpolator(ease).start();
+                        row.animate().alpha(on?1f:.76f).translationX(on?su(3):0).setDuration(140).setInterpolator(ease).start();
+                    });
+                    row.setOnClickListener(w->{
+                        if(titleSearchActive){pop.dismiss();return;}
+                        discChoice[group]=idx;prefs.edit().putInt("discovery_filter_"+group,idx).apply();
+                        button.setText(labels[idx]+"  \u25be");
+                        button.setContentDescription(DISC_LABELS[group]+", "+labels[idx]);
+                        pop.dismiss();renderSearch(searchResultsHost,searchField.getText().toString());
+                    });
+                    menu.addView(row,new LinearLayout.LayoutParams(MATCH,rh));
+                }
+                pop.setOnDismissListener(()->{
+                    if(discoveryFilterPopup==pop)discoveryFilterPopup=null;
+                    if(titleSearchActive){if(searchField!=null)searchField.requestFocus();}
+                    else button.requestFocus();
+                });
+                panel.setPivotX(mw*.5f);panel.setPivotY(0);panel.setScaleX(.94f);panel.setScaleY(.91f);panel.setAlpha(0f);
+                pop.showAsDropDown(button,(button.getWidth()-mw)/2,su(6));
+                panel.animate().alpha(1f).scaleX(1).scaleY(1).setInterpolator(ease).setDuration(190).start();
+                menu.getChildAt(discChoice[group]).requestFocus();
+            });
+            Arrays.fill(shelfOptions[group],button);discFilters[group]=button;
+            band.addView(button,new LinearLayout.LayoutParams(MATCH,su(33)));
+            return;
+        }
+        for(int i=0;i<labels.length;i++){
+            final int opt=i;
+            TextView chip=shelfText(labels[i],12.5f,Color.WHITE,Typeface.DEFAULT_BOLD);
+            chip.setSingleLine(true);chip.setGravity(Gravity.CENTER);chip.setFocusable(true);
+            chip.setContentDescription(DISC_LABELS[group]+", "+labels[i]);
+            chip.setOnFocusChangeListener((v,on)->tintOption(chip,discChoice[group]==opt));
+            chip.setOnClickListener(v->{
+                if(titleSearchActive)return;
+                discChoice[group]=opt;prefs.edit().putInt("discovery_filter_"+group,opt).apply();
+                for(int j=0;j<labels.length;j++)tintOption(shelfOptions[group][j],j==opt);
+                if(searchField.length()==0)renderSearch(searchResultsHost,"");
+                chip.requestFocus();
+            });
+            chip.setOnKeyListener(headerDown());tintOption(chip,i==discChoice[group]);
+            shelfOptions[group][i]=chip;
+            band.addView(chip,new LinearLayout.LayoutParams(0,su(33),1));
+        }
+        discFilters[group]=shelfOptions[group][0];
+    }
+    private void addDiscoveryControls(LinearLayout column) {
+        floatingNav.setVisibility(View.GONE);
+        column.setPadding(su(25),su(7),su(25),0);
+        column.setBackgroundColor(0xff08090c);
+        LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);
+        searchField.setHint("Search titles");searchField.setGravity(Gravity.CENTER_VERTICAL);
+        searchField.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,su(14));
+        searchField.setPadding(su(12),0,su(8),0);
+        searchField.setBackground(round(0x25ffffff,su(18)));
+        searchField.setOnFocusChangeListener((v,on)->{
+            GradientDrawable bg=round(on?0x39ffffff:0x20ffffff,su(18));
+            if(on)bg.setStroke(su(2),Color.WHITE);
+            v.setBackground(bg);
+            if(!on&&searchKeyboardOpenRequested)hideSearchKeyboard();
+        });
+        line.addView(searchField,new LinearLayout.LayoutParams(0,su(35),23f));
+        addRule(line,true);makeOptions(line,0,20f);
+        addRule(line,true);makeOptions(line,1,13f);
+        addRule(line,true);makeOptions(line,2,16f);
+        addRule(line,true);makeOptions(line,3,16f);
+        addRule(line,true);
+        TextView live=shelfText("TMDB",11.5f,Color.WHITE,Typeface.DEFAULT_BOLD);
+        live.setFocusable(true);live.setGravity(Gravity.CENTER);
+        live.setContentDescription("Open TMDB catalogue and token settings");
+        live.setOnClickListener(v->{discLive=true;showPage("search");});
+        live.setOnFocusChangeListener((v,on)->tintOption(live,false));
+        live.setOnKeyListener(headerDown());tintOption(live,false);
+        line.addView(live,new LinearLayout.LayoutParams(0,su(33),7f));
+        column.addView(line,new LinearLayout.LayoutParams(MATCH,su(43)));
+        addRule(column,false);
+    }
+    private static final ExecutorService POSTER_ART=java.util.concurrent.Executors.newFixedThreadPool(3);
+    private static final ExecutorService HERO_ART=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final android.util.LruCache<String,Bitmap> discoveryArt=new android.util.LruCache<String,Bitmap>(20*1024*1024){
+        @Override protected int sizeOf(String key,Bitmap image){return image.getByteCount();}
+    };
+    private void discoveryImage(ImageView view,String path,boolean priority){
+        view.setTag(path);
+        if(path==null||!path.startsWith("/"))return;
+        Bitmap b=discoveryArt.get(path);
+        if(b!=null){view.setImageBitmap(b);return;}
+        java.lang.ref.WeakReference<ImageView> ref=new java.lang.ref.WeakReference<>(view);
+        (priority?HERO_ART:POSTER_ART).execute(()->{
+            try{
+                ImageView target=ref.get();
+                if(target==null||!path.equals(target.getTag()))return;
+                Bitmap bitmap=discoveryArt.get(path);
+                if(bitmap==null){bitmap=TmdbClient.image(path);if(bitmap!=null)discoveryArt.put(path,bitmap);}
+                final Bitmap ready=bitmap;
+                mainHandler.post(()->{
+                    ImageView dest=ref.get();
+                    if(dest!=null&&ready!=null&&path.equals(dest.getTag())){
+                        dest.setImageBitmap(ready);
+                        if(priority){dest.setAlpha(0.55f);dest.animate().alpha(1f).setDuration(180).start();}
+                    }
+                });
+            }catch(Exception ignored){}
+        });
+    }
+    private void shelfArt(ImageView image,DiscTitle d,boolean banner){
+        image.animate().cancel();image.setAlpha(1f);
+        image.setTag(null);image.setImageDrawable(null);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        String path=banner&&d.back.startsWith("/")?d.back:d.poster;
+        discoveryImage(image,path,banner);
+    }
+    private void setFeature(DiscTitle d) {
+        if(shelfName!=null)shelfName.setText(d.name);
+    }
+    private View shelfFade(GradientDrawable.Orientation orientation,int... colors) {
+        View shade=new View(this);shade.setBackground(new GradientDrawable(orientation,colors));return shade;
+    }
+    private void addCinematicBackdrop(FrameLayout box,ImageView photo,int width,int height,int color){
+        int artWidth=(int)(width*.73f);
+        photo.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        FrameLayout.LayoutParams art=new FrameLayout.LayoutParams(artWidth,height,Gravity.RIGHT|Gravity.TOP);
+        box.addView(photo,art);
+        box.addView(shelfFade(GradientDrawable.Orientation.LEFT_RIGHT,color,color,0xd508090c,0x3508090c,0x0008090c),
+                new FrameLayout.LayoutParams(width,height));
+        box.addView(shelfFade(GradientDrawable.Orientation.TOP_BOTTOM,0x0008090c,0x1008090c,0x7008090c,color),
+                new FrameLayout.LayoutParams(width,height));
+        box.addView(shelfFade(GradientDrawable.Orientation.LEFT_RIGHT,0x0008090c,color),
+                new FrameLayout.LayoutParams(su(28),height,Gravity.RIGHT));
+    }
+    private void displayShelf(LinearLayout host,String q,List<DiscTitle> titles){
+        posterRows.clear();shelfName=null;shelfInfo=null;shelfStory=null;shelfScene=null;
+        List<DiscTitle> found=new ArrayList<>(),hidden=new ArrayList<>();
+        for(DiscTitle d:titles){
+            if(prefs.getBoolean(d.key,false))hidden.add(d);else found.add(d);
+        }
+        if(!found.isEmpty()){
+            shelfName=shelfText("",22,Color.WHITE,Typeface.create("sans-serif-medium",0));
+            shelfName.setSingleLine(true);shelfName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            shelfName.setGravity(Gravity.CENTER_VERTICAL);shelfName.setPadding(su(5),0,su(5),0);
+            host.addView(shelfName,new LinearLayout.LayoutParams(MATCH,su(40)));
+        }
+        ScrollView scroll=new ScrollView(this);scroll.setVerticalScrollBarEnabled(false);
+        scroll.setFocusable(false);scroll.setSmoothScrollingEnabled(true);
+        LinearLayout body=new LinearLayout(this);body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(0,0,0,su(12));body.setClipChildren(false);body.setClipToPadding(false);
+        scroll.addView(body,new FrameLayout.LayoutParams(MATCH,WRAP));
+        host.addView(scroll,new LinearLayout.LayoutParams(MATCH,0,1));
+        if(found.isEmpty()){
+            addSearchPrompt(body,q.isEmpty()?"No matches in these India streaming listings. Try another filter.":hidden.isEmpty()?"No movie or series title matches. Try another spelling.":"Matching titles are hidden. Restore them below.");
+        }else{
+            List<DiscTitle> first=found;
+            if(!q.isEmpty())discShelf(body,"Search results",found,scroll);
+            else{
+                List<DiscTitle> recent=new ArrayList<>(),catalog=new ArrayList<>(),featured=new ArrayList<>();
+                for(DiscTitle d:found)(d.recentRelease?recent:catalog).add(d);
+                // Keep the release shelf intact and select up to one older title per service for featured.
+                java.util.HashSet<String> featuredKeys=new java.util.HashSet<>();
+                for(int p=1;p<DISC_OPTIONS[2].length;p++){
+                    List<DiscTitle> available=new ArrayList<>();
+                    for(DiscTitle d:catalog)if((d.mask&(1<<p))!=0&&!featuredKeys.contains(d.key))available.add(d);
+                    if(available.size()>1){DiscTitle d=available.get(0);featured.add(d);featuredKeys.add(d.key);}
+                }
+                if(!featured.isEmpty()){discShelf(body,"Featured",featured,scroll);first=featured;}
+                else if(!recent.isEmpty())first=recent;
+                if(!recent.isEmpty())discShelf(body,discChoice[0]==0?"New releases \u00b7 7 days":"New releases \u00b7 30 days",recent,scroll);
+                java.util.HashSet<String> used=new java.util.HashSet<>(featuredKeys);
+                for(int p=1;p<DISC_OPTIONS[2].length;p++){
+                    List<DiscTitle> group=new ArrayList<>(),fallback=new ArrayList<>();
+                    for(DiscTitle d:found)if((d.mask&(1<<p))!=0){
+                        fallback.add(d);
+                        if(!d.recentRelease&&!used.contains(d.key))group.add(d);
+                    }
+                    // Preserve access to each service even when its catalogue is small.
+                    if(group.isEmpty())group=fallback;
+                    if(!group.isEmpty()){
+                        discShelf(body,"On "+DISC_OPTIONS[2][p],group,scroll);
+                        for(DiscTitle d:group)used.add(d.key);
+                    }
+                }
+                if(posterRows.isEmpty())discShelf(body,"Available now",found,scroll);
+            }
+            setFeature(first.get(0));
+        }
+        if(!hidden.isEmpty()){
+            TextView restore=shelfText("Restore hidden titles ("+hidden.size()+")",14,Color.WHITE,Typeface.DEFAULT_BOLD);
+            restore.setFocusable(true);restore.setGravity(Gravity.CENTER);
+            restore.setOnFocusChangeListener((v,on)->tintOption(restore,false));tintOption(restore,false);
+            restore.setOnClickListener(v->{
+                String[] options=new String[hidden.size()+1];
+                for(int i=0;i<hidden.size();i++)options[i]=hidden.get(i).name;
+                options[hidden.size()]="Restore all";
+                new AlertDialog.Builder(this).setTitle("Restore hidden titles").setItems(options,(dlg,i)->{
+                    SharedPreferences.Editor editor=prefs.edit();
+                    for(int k=0;k<hidden.size();k++)if(i==k||i==hidden.size())editor.remove(hidden.get(k).key);
+                    editor.apply();renderSearch(host,q);focusDiscoveryHeader(0);
+                }).show();
+            });
+            body.addView(restore,new LinearLayout.LayoutParams(su(260),su(38)));
+            addShelfFooterFocus(restore);
+        }
+        addTmdbCreditsFooter(body);
+        addShelfFooterFocus(body.getChildAt(body.getChildCount()-1));
+    }
+    private void addShelfFooterFocus(View view){
+        final int row=posterRows.size();posterRows.add(Collections.singletonList(view));
+        view.setOnKeyListener((v,k,e)->{
+            if(e.getAction()!=KeyEvent.ACTION_DOWN)return false;
+            if(k==KeyEvent.KEYCODE_DPAD_UP){if(row>0)posterRows.get(row-1).get(0).requestFocus();
+                else focusDiscoveryHeader(0);return true;}
+            if(k==KeyEvent.KEYCODE_DPAD_DOWN&&row+1<posterRows.size()){
+                posterRows.get(row+1).get(0).requestFocus();return true;
+            }
+            return false;
+        });
+    }
+    private LinearLayout providerMarks(DiscTitle d,boolean labelled){
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);
+        int count=0;
+        if(d.mask==0){
+            TextView note=shelfText(labelled?d.availability():d.availabilityChecked?"No listed service":"Not confirmed",
+                    labelled?12.5f:9,0xffb9c3d1,Typeface.DEFAULT);
+            note.setSingleLine(true);note.setGravity(Gravity.CENTER_VERTICAL);
+            row.addView(note,new LinearLayout.LayoutParams(WRAP,WRAP));
+            return row;
+        }
+        for(int p=1;p<DISC_OPTIONS[2].length;p++)if((d.mask&(1<<p))!=0){
+            if(!labelled&&count>=3)break;
+            LinearLayout mark=new LinearLayout(this);mark.setGravity(Gravity.CENTER_VERTICAL);
+            String path=d.logos[p];
+            if(path!=null&&path.startsWith("/")){
+                // Keep the name as a fallback beneath the logo if image loading fails.
+                FrameLayout icon=new FrameLayout(this);int size=su(labelled?25:17);
+                icon.setBackground(round(0xff252a34,su(4)));icon.setClipToOutline(true);
+                TextView initial=shelfText(DISC_OPTIONS[2][p].substring(0,1),labelled?13:10,Color.WHITE,Typeface.DEFAULT_BOLD);
+                initial.setGravity(Gravity.CENTER);icon.addView(initial,new FrameLayout.LayoutParams(MATCH,MATCH));
+                ImageView logo=new ImageView(this);logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                icon.addView(logo,new FrameLayout.LayoutParams(MATCH,MATCH));discoveryImage(logo,path,false);
+                mark.addView(icon,new LinearLayout.LayoutParams(size,size));
+            }
+            if(labelled||path==null||!path.startsWith("/")){
+                String[] compact={"","N","Prime","ZEE5","Apple","Hotstar","Sony"};
+                TextView name=shelfText(labelled?DISC_OPTIONS[2][p]:compact[p],labelled?12.5f:9,0xffe6e9f1,Typeface.DEFAULT_BOLD);
+                name.setSingleLine(true);name.setPadding(su(labelled?5:2),0,su(2),0);
+                mark.addView(name);
+            }
+            mark.setContentDescription(DISC_OPTIONS[2][p]);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(WRAP,WRAP);lp.rightMargin=su(labelled?9:4);
+            row.addView(mark,lp);count++;
+        }
+        return row;
+    }
+    private void discShelf(LinearLayout body,String label,List<DiscTitle> items,ScrollView scroll) {
+        final int row=posterRows.size();
+        List<View> cards=new ArrayList<>();posterRows.add(cards);
+        LinearLayout shelf=new LinearLayout(this);shelf.setOrientation(LinearLayout.VERTICAL);
+        shelf.setClipChildren(false);shelf.setClipToPadding(false);
+        body.addView(shelf,new LinearLayout.LayoutParams(MATCH,su(221)));
+        if(row!=0)addRule(shelf,false);
+        LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(su(6),0,su(6),0);
+        bar.addView(shelfText(label,18,Color.WHITE,Typeface.DEFAULT_BOLD),new LinearLayout.LayoutParams(0,WRAP,1));
+        TextView position=shelfText(items.size()+" titles",11,0xffaeb5c2,Typeface.DEFAULT);
+        bar.addView(position);shelf.addView(bar,new LinearLayout.LayoutParams(MATCH,su(31)));
+        HorizontalScrollView track=new HorizontalScrollView(this);
+        track.setHorizontalScrollBarEnabled(false);track.setFocusable(false);track.setClipToPadding(false);
+        LinearLayout strip=new LinearLayout(this);strip.setClipChildren(false);strip.setClipToPadding(false);
+        strip.setPadding(su(9),su(8),su(9),su(8));
+        track.addView(strip,new FrameLayout.LayoutParams(WRAP,MATCH));
+        shelf.addView(track,new LinearLayout.LayoutParams(MATCH,su(187)));
+        for(DiscTitle d:items){
+            final int index=cards.size();
+            LinearLayout tile=new LinearLayout(this);tile.setOrientation(LinearLayout.VERTICAL);
+            tile.setGravity(Gravity.CENTER_HORIZONTAL);tile.setClipChildren(false);tile.setClipToPadding(false);
+            cards.add(tile);tile.setFocusable(true);tile.setClickable(true);
+            disablePlatformFocusHighlight(tile);
+            FrameLayout cover=new FrameLayout(this);
+            cover.setBackground(round(0xff1a222c,su(7)));cover.setClipToOutline(true);
+            TextView fallback=shelfText(d.name,13,Color.WHITE,Typeface.DEFAULT_BOLD);
+            fallback.setGravity(Gravity.CENTER);fallback.setPadding(su(6),su(6),su(6),su(6));
+            fallback.setMaxLines(5);cover.addView(fallback,new FrameLayout.LayoutParams(MATCH,MATCH));
+            ImageView photo=new ImageView(this);shelfArt(photo,d,false);
+            cover.addView(photo,new FrameLayout.LayoutParams(MATCH,MATCH));
+            // 102 x 153, true 2:3 poster aspect ratio.
+            tile.addView(cover,new LinearLayout.LayoutParams(su(102),su(153)));
+            LinearLayout marks=providerMarks(d,false);marks.setGravity(Gravity.CENTER);
+            tile.addView(marks,new LinearLayout.LayoutParams(MATCH,su(19)));
+            GradientDrawable border=round(Color.TRANSPARENT,su(7));
+            border.setStroke(su(1),0x22ffffff);cover.setForeground(border);
+            tile.setContentDescription(d.name+", "+d.info());
+            tile.setOnFocusChangeListener((v,on)->{
+                border.setStroke(on?su(2):su(1),on?0xfff2f7ff:0x22ffffff);
+                v.setTranslationZ(on?su(7):0);
+                v.setBackground(on?round(0x183f6a9c,su(8)):null);
+                float zoom=on?1.055f:1f;
+                v.animate().scaleX(zoom).scaleY(zoom).setDuration(150).start();
+                if(!on)return;
+                setFeature(d);position.setText((index+1)+" / "+items.size());
+                v.post(()->{
+                    if(!v.hasFocus()||!v.isAttachedToWindow())return;
+                    scroll.smoothScrollTo(0,shelf.getTop());
+                    track.smoothScrollTo(Math.max(0,v.getLeft()-(track.getWidth()-v.getWidth())/2),0);
+                });
+            });
+            tile.setOnKeyListener((v,k,e)->{
+                if(e.getAction()!=KeyEvent.ACTION_DOWN)return false;
+                if(k==KeyEvent.KEYCODE_DPAD_LEFT||k==KeyEvent.KEYCODE_DPAD_RIGHT){
+                    int next=index+(k==KeyEvent.KEYCODE_DPAD_RIGHT?1:-1);
+                    if(next>=0&&next<cards.size())cards.get(next).requestFocus();
+                    return true;
+                }
+                if(k==KeyEvent.KEYCODE_DPAD_UP||k==KeyEvent.KEYCODE_DPAD_DOWN){
+                    int next=row+(k==KeyEvent.KEYCODE_DPAD_DOWN?1:-1);
+                    if(next<0)focusDiscoveryHeader(2);
+                    else if(next<posterRows.size()){
+                        List<View> other=posterRows.get(next);
+                        other.get(Math.min(index,other.size()-1)).requestFocus();
+                    }
+                    return true;
+                }
+                return false;
+            });
+            tile.setOnClickListener(v->discDetails(d));
+            tile.setOnLongClickListener(v->{discDetails(d);return true;});
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(su(102),su(172));
+            if(index+1<items.size())lp.rightMargin=su(13);
+            strip.addView(tile,lp);
+        }
+    }
+    private TextView detailButton(String label,boolean primary){
+        TextView button=shelfText(label,14,Color.WHITE,Typeface.DEFAULT_BOLD);
+        button.setGravity(Gravity.CENTER);button.setSingleLine(true);button.setFocusable(true);
+        button.setPadding(su(16),0,su(16),0);
+        View.OnFocusChangeListener style=(v,on)->{
+            GradientDrawable bg=round(on?0xfff4f5f8:primary?0xff344052:0xff242a33,su(19));
+            if(on)bg.setStroke(su(1),0xffffffff);
+            button.setTextColor(on?0xff0b111a:0xfff6f7f9);
+            button.setBackground(bg);
+        };
+        button.setOnFocusChangeListener(style);style.onFocusChange(button,false);
+        return button;
+    }
+    private static final String[][] TV_APPS={
+        {},{"com.netflix.ninja","com.netflix.mediaclient"},{"com.amazon.firebat","com.amazon.avod","com.amazon.amazonvideo.livingroom","com.amazon.avod.thirdpartyclient"},
+        {"com.zee5.amazon","com.zee5","com.graymatrix.did"},{"com.apple.atve.amazon.appletv","com.apple.atve.androidtv.appletv"},
+        {"in.startv.hotstar","in.startv.hotstar.dplus.tv"},{"com.onemainstream.sonyliv.android","com.sonyliv","com.sonyliv.tv"}};
+    private static boolean titlePage(int p,String address){
+        try{
+            java.net.URI u=new java.net.URI(address);
+            if(!"https".equals(u.getScheme())||u.getHost()==null||u.getUserInfo()!=null||u.getPort()!=-1||u.getQuery()!=null||u.getFragment()!=null)return false;
+            String host=u.getHost().toLowerCase(Locale.ROOT).replaceFirst("^www[.]","");
+            String path=u.getRawPath();
+            if(path.contains("..")||path.contains("%")||path.contains("//"))return false;
+            switch(p){
+                case 1:return host.equals("netflix.com")&&path.matches("/([a-z]{2}(-[a-z]{2})?/)?title/[0-9]+/?");
+                case 2:return host.equals("primevideo.com")&&path.matches("/(region/[a-z]+/)?detail/([A-Za-z0-9_-]+/)?[A-Z0-9]{10,32}/?");
+                case 3:return host.equals("zee5.com")&&path.matches("/(movies/details|tv-shows/details|web-series/details)/[^/]+/[^/]+/?");
+                case 4:return host.equals("tv.apple.com")&&path.matches("/([a-z]{2}/)?(movie|show)/[^/]+/umc[.]cmc[.][A-Za-z0-9]+/?");
+                case 5:return host.equals("hotstar.com")&&path.matches("/(in/)?(movies|shows|tv)/[^/]+/[0-9]+/?");
+                case 6:return host.equals("sonyliv.com")&&path.matches("/(movies|shows|web-series)/[A-Za-z0-9_-]+-[0-9]+/?");
+            }
+        }catch(Exception ignored){}
+        return false;
+    }
+    private final LruCache<String,String> directLinks=new LruCache<>(100);
+    private static String cleanOffer(int p,String raw){
+        String v=raw.split("[?#]",2)[0];
+        if(p==2&&raw.matches("https://app[.]primevideo[.]com/detail[?]gti=amzn1[.]dv[.]gti[.][a-zA-Z0-9-]+(&.*)?"))
+            return raw.split("&",2)[0];
+        if(p==3)v=v.replaceFirst("^(https://www[.]zee5[.]com/(?:web-series|tv-shows)/details/[^/]+/[^/]+)/.*","$1");
+        if(p==6)v=v.replaceFirst("^(https://www[.]sonyliv[.]com/shows/[^/]+)/.*","$1");
+        if(p==4&&v.startsWith("https://tv.apple.com/in/episode/")){
+            java.util.regex.Matcher m=java.util.regex.Pattern.compile("[?&]showId=(umc[.]cmc[.][a-zA-Z0-9]+)(&|$)").matcher(raw);
+            if(m.find())v="https://tv.apple.com/in/show/"+v.split("/")[5]+"/"+m.group(1);
+        }
+        if(p==5&&v.matches("https://www[.]hotstar[.]com/in/[0-9]+"))return v;
+        if(p==1)v=v.replaceFirst("^https://www[.]netflix[.]com/watch/","https://www.netflix.com/title/");
+        return titlePage(p,v)?v:"";
+    }
+    private static String offerFor(org.json.JSONObject result,int id,int type,int p)throws Exception{
+        org.json.JSONArray edges=result.getJSONObject("data").getJSONObject("popularTitles").getJSONArray("edges");
+        for(int i=0;i<edges.length();i++){
+            org.json.JSONObject node=edges.getJSONObject(i).getJSONObject("node");
+            if(!(type==1?"Movie":"Show").equals(node.optString("__typename")))continue;
+            org.json.JSONObject content=node.optJSONObject("content");
+            org.json.JSONObject ext=content==null?null:content.optJSONObject("externalIds");
+            if(ext==null||id<=0||!String.valueOf(id).equals(ext.optString("tmdbId")))continue;
+            org.json.JSONArray offers=node.optJSONArray("offers");
+            if(offers==null)continue;
+            for(int j=0;j<offers.length();j++){
+                org.json.JSONObject offer=offers.getJSONObject(j);
+                if(service(offer.getJSONObject("package").optString("clearName"))!=p)continue;
+                String link=cleanOffer(p,offer.optString("standardWebURL",""));
+                if(p==5||p==6){
+                    String path=p==5?"content":"asset",scheme=p==5?"hotstar":"sony";
+                    java.util.regex.Matcher match=java.util.regex.Pattern.compile(
+                        "^intent://"+path+"/([0-9]{1,20})#Intent;(?:launchFlags=0x[0-9A-Fa-f]+;)?scheme="+scheme+";end$"
+                    ).matcher(offer.optString("tv",""));
+                    if(match.matches())return scheme+"://"+path+"/"+match.group(1)+"|"+link;
+                }
+                if(!link.isEmpty())return link;
+            }
+        }
+        return "";
+    }
+    private String indiaOffer(DiscTitle d,int p)throws Exception{
+        org.json.JSONObject vars=new org.json.JSONObject().put("country","IN").put("language","en")
+            .put("filter",new org.json.JSONObject().put("searchQuery",d.name));
+        String query="query Lookup($filter:TitleFilter!, $country:Country!, $language:Language!){ popularTitles(country:$country,filter:$filter,first:12,sortBy:POPULAR,sortRandomSeed:0){ edges{node{__typename ... on MovieOrShowOrSeason { content(country:$country,language:$language){ ... on MovieOrShowOrSeasonContent {externalIds{tmdbId}} } offers(country:$country,platform:WEB,filter:{bestOnly:false}){standardWebURL package{clearName}} }}}}}";
+        if(p==5||p==6)query=query.replace("standardWebURL package","standardWebURL tv:deeplinkURL(platform:ANDROID_TV) package");
+        byte[] payload=new org.json.JSONObject().put("query",query).put("variables",vars).toString().getBytes("UTF-8");
+        java.net.HttpURLConnection c=(java.net.HttpURLConnection)new java.net.URL("https://apis.justwatch.com/graphql").openConnection();
+        c.setInstanceFollowRedirects(false);c.setConnectTimeout(5000);c.setReadTimeout(8500);
+        c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");
+        try{
+            try(java.io.OutputStream out=c.getOutputStream()){out.write(payload);}
+            try(java.io.InputStream in=c.getInputStream();java.io.ByteArrayOutputStream buf=new java.io.ByteArrayOutputStream()){
+                byte[] b=new byte[8192];int n;
+                while((n=in.read(b))!=-1){if(n+buf.size()>2000000)return "";buf.write(b,0,n);}
+                return offerFor(new org.json.JSONObject(buf.toString("UTF-8")),d.id,d.type,p);
+            }
+        }finally{c.disconnect();}
+    }
+    private String resolvePage(DiscTitle d,int p)throws Exception{
+        String key=d.key+"."+p;
+        String hit=directLinks.get(key);if(hit!=null)return hit;
+        try{String page=indiaOffer(d,p);if(!page.isEmpty()){directLinks.put(key,page);return page;}}catch(Exception ignored){}
+        String token=TmdbKeyStore.load(this);
+        if(token==null||token.isEmpty())return "";
+        org.json.JSONObject data=apiShelf(token,(d.type==1?"movie/":"tv/")+d.id+"?append_to_response=external_ids");
+        String home=data.optString("homepage","").split("[?#]",2)[0];
+        if(titlePage(p,home)){directLinks.put(key,home);return home;}
+        org.json.JSONObject ids=data.optJSONObject("external_ids");
+        String q=ids==null?"":ids.optString("wikidata_id","");
+        if(!q.matches("Q[0-9]+"))return "";
+        java.net.HttpURLConnection c=(java.net.HttpURLConnection)new java.net.URL("https://www.wikidata.org/wiki/Special:EntityData/"+q+".json").openConnection();
+        c.setRequestProperty("User-Agent","LiquidHome/1.0 (https://github.com/Darklord9156/Fire-TV-Stick-launcher-claude-cleanyourTV)");
+        c.setConnectTimeout(3500);c.setReadTimeout(5000);
+        try(java.io.InputStream in=c.getInputStream();java.io.ByteArrayOutputStream buf=new java.io.ByteArrayOutputStream()){
+            byte[] bytes=new byte[8192];int n;
+            while((n=in.read(bytes))!=-1){if(buf.size()+n>1500000)return "";buf.write(bytes,0,n);}
+            org.json.JSONObject claims=new org.json.JSONObject(buf.toString("UTF-8")).getJSONObject("entities").getJSONObject(q).getJSONObject("claims");
+            for(String prop:new String[]{p==1?"P1874":p==2?"P14440":"","P856"}){
+                org.json.JSONArray a=claims.optJSONArray(prop);if(a==null)continue;
+                for(int j=0;j<a.length();j++){
+                    org.json.JSONObject claim=a.getJSONObject(j);
+                    if("deprecated".equals(claim.optString("rank")))continue;
+                    org.json.JSONObject val=claim.getJSONObject("mainsnak").optJSONObject("datavalue");
+                    if(val==null)continue;
+                    String v=val.optString("value","");
+                    if(prop.equals("P1874"))v="https://www.netflix.com/title/"+v;
+                    if(prop.equals("P14440"))v="https://www.primevideo.com/detail/"+v;
+                    if(titlePage(p,v)){directLinks.put(key,v);return v;}
+                }
+            }
+        }finally{c.disconnect();}
+        return "";
+    }
+    private void openProvider(DiscTitle d,int p,android.app.Dialog dialog,TextView play){
+        if(!play.isEnabled())return;
+        play.setEnabled(false);play.setText("Finding…");
+        FEEDS.execute(()->{
+            String link="";
+            try{link=resolvePage(d,p);}catch(Exception ignored){}
+            final String url=link;
+            mainHandler.post(()->{
+                play.setEnabled(true);play.setText("Play");
+                if(!dialog.isShowing()||isFinishing()||homeHasPaused||!play.hasWindowFocus())return;
+                if(!url.isEmpty()){
+                    List<String> routes=new ArrayList<>();
+                    if(p==1){
+                        String id=Uri.parse(url).getLastPathSegment();
+                        if(id!=null&&id.matches("[0-9]+"))routes.add("netflix://title/"+id);
+                    }
+                    int split=url.indexOf('|');
+                    if((p==5||p==6)&&split>0){
+                        routes.add(url.substring(0,split));
+                        if(split+1<url.length())routes.add(url.substring(split+1));
+                    }else routes.add(url);
+                    for(String route:routes)for(String pkg:TV_APPS[p]){
+                        Intent intent=new Intent(Intent.ACTION_VIEW,Uri.parse(route)).setPackage(pkg);
+                        if(route.startsWith("netflix:"))intent.putExtra("amzn_deeplink_data",intent.getData().getLastPathSegment());
+                        try{startActivity(intent);return;}catch(RuntimeException ignored){}
+                    }
+                }
+                PhotoMenu fallback=new PhotoMenu(url.isEmpty()?"No matching title page":"App cannot open this link");
+                for(String pkg:TV_APPS[p]){
+                    Intent search=new Intent(Intent.ACTION_SEARCH).setPackage(pkg).putExtra(android.app.SearchManager.QUERY,d.name);
+                    if(search.resolveActivity(getPackageManager())==null)continue;
+                    fallback.row("Search "+DISC_OPTIONS[2][p],"",()->{
+                        fallback.box.dismiss();
+                        try{startActivity(search);}catch(RuntimeException ex){Toast.makeText(this,"Search unavailable",Toast.LENGTH_SHORT).show();}
+                    });break;
+                }
+                for(String pkg:TV_APPS[p]){
+                    Intent launch=getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
+                    if(launch==null)launch=getPackageManager().getLaunchIntentForPackage(pkg);
+                    if(launch==null)continue;
+                    final Intent app=launch;
+                    fallback.row("Open "+DISC_OPTIONS[2][p],"Home",()->{
+                        fallback.box.dismiss();
+                        try{startActivity(app);}catch(RuntimeException ex){Toast.makeText(this,"App unavailable",Toast.LENGTH_SHORT).show();}
+                    });
+                    break;
+                }
+                fallback.row("Back to title","",fallback.box::dismiss);fallback.open(0);
+            });
+        });
+    }
+    private void chooseService(DiscTitle item,android.app.Dialog dialog,TextView play){
+        if(item.mask==0){Toast.makeText(this,item.availability(),Toast.LENGTH_SHORT).show();return;}
+        PhotoMenu options=new PhotoMenu("Choose a service");
+        for(int i=1;i<=6;i++)if((item.mask&(1<<i))!=0){
+            int p=i;
+            if(Integer.bitCount(item.mask)==1){openProvider(item,p,dialog,play);return;}
+            options.row(DISC_OPTIONS[2][p],"",()->{options.box.dismiss();openProvider(item,p,dialog,play);});
+        }
+        options.open(0);
+    }
+    private void discDetails(DiscTitle item){
+        hideSearchKeyboard();
+        final android.app.Dialog dialog=new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        int width=su(560);
+        int height=Math.min(su(265),getResources().getDisplayMetrics().heightPixels-su(44));
+        FrameLayout card=new FrameLayout(this);
+        card.setBackground(round(0xff10141c,su(19)));card.setClipToOutline(true);
+        GradientDrawable edge=round(Color.TRANSPARENT,su(19));edge.setStroke(su(1),0x46ffffff);
+        card.setForeground(edge);
+        LinearLayout content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(su(22),su(20),su(22),su(14));
+        card.addView(content,new FrameLayout.LayoutParams(MATCH,MATCH));
+        LinearLayout section=new LinearLayout(this);section.setGravity(Gravity.CENTER_VERTICAL);
+        content.addView(section,new LinearLayout.LayoutParams(MATCH,0,1));
+        int coverWidth=Math.min(su(180),Math.max(su(95),(height-su(104))*2/3));
+        FrameLayout poster=new FrameLayout(this);
+        poster.setBackground(round(0xff222a34,su(10)));poster.setClipToOutline(true);
+        TextView posterFallback=shelfText(item.name,19,Color.WHITE,Typeface.DEFAULT_BOLD);
+        posterFallback.setGravity(Gravity.CENTER);posterFallback.setPadding(su(7),0,su(7),0);
+        poster.addView(posterFallback,new FrameLayout.LayoutParams(MATCH,MATCH));
+        ImageView art=new ImageView(this);shelfArt(art,item,false);
+        poster.addView(art,new FrameLayout.LayoutParams(MATCH,MATCH));
+        LinearLayout.LayoutParams posterLp=new LinearLayout.LayoutParams(coverWidth,coverWidth*3/2);
+        posterLp.rightMargin=su(24);section.addView(poster,posterLp);
+        LinearLayout info=new LinearLayout(this);info.setOrientation(LinearLayout.VERTICAL);
+        section.addView(info,new LinearLayout.LayoutParams(0,MATCH,1));
+        TextView title=shelfText(item.name,item.name.length()>30?20:24,Color.WHITE,Typeface.create("sans-serif-medium",0));
+        title.setMaxLines(2);title.setEllipsize(android.text.TextUtils.TruncateAt.END);title.setIncludeFontPadding(false);title.setLetterSpacing(-.02f);
+        info.addView(title,new LinearLayout.LayoutParams(MATCH,WRAP));
+        String meta=item.year+"  \u00b7  "+(item.type==1?"Movie":"Series")+"  \u00b7  "+item.language;
+        TextView metadata=shelfText(meta,13,0xffb6c0ce,Typeface.DEFAULT);
+        metadata.setPadding(0,su(7),0,su(12));info.addView(metadata);
+        TextView heading=shelfText(item.mask==0?"Streaming availability":"Available on",12,0xffc4ccd8,Typeface.DEFAULT_BOLD);
+        info.addView(heading);
+        HorizontalScrollView services=new HorizontalScrollView(this);services.setHorizontalScrollBarEnabled(false);
+        services.setFocusable(false);
+        services.addView(providerMarks(item,true),new FrameLayout.LayoutParams(WRAP,MATCH));
+        LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(MATCH,su(33));
+        sp.bottomMargin=su(7);info.addView(services,sp);
+        if(!item.availabilityChecked){
+            final String token=TmdbKeyStore.load(this);
+            final int request=shelfRequest;
+            if(token!=null&&!token.isEmpty())TITLE_PROVIDERS.execute(()->{
+                try{
+                    TitleAvailability available=findTitleProviders(token,item,request);
+                    if(available==null)return;
+                    mainHandler.post(()->{
+                        if(request!=shelfRequest||isFinishing())return;
+                        item.mask=available.mask;item.availabilityChecked=true;
+                        System.arraycopy(available.logos,0,item.logos,0,7);
+                        if(dialog.isShowing()){
+                            heading.setText(item.mask==0?"Streaming availability":"Available on");
+                            services.removeAllViews();
+                            services.addView(providerMarks(item,true),new FrameLayout.LayoutParams(WRAP,MATCH));
+                        }
+                        if(shelfScene!=null&&item.key.equals(shelfScene.getContentDescription())&&shelfInfo!=null)shelfInfo.setText(item.info());
+                    });
+                }catch(Exception ignored){}
+            });
+        }
+        LinearLayout footer=new LinearLayout(this);footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(0,su(12),0,0);
+        TextView source=shelfText("Availability in India \u00b7 JustWatch / TMDB",10.5f,0xffa9b2bf,Typeface.DEFAULT);
+        source.setMaxLines(2);footer.addView(source,new LinearLayout.LayoutParams(0,WRAP,1));
+        TextView play=detailButton("Play",true);
+        play.setOnClickListener(v->chooseService(item,dialog,play));
+        TextView back=detailButton("Back",false);
+        boolean hidden=prefs.getBoolean(item.key,false);
+        TextView dismiss=detailButton(hidden?"Restore":"Not interested",false);
+        LinearLayout.LayoutParams bp=new LinearLayout.LayoutParams(su(92),su(37));
+        bp.rightMargin=su(8);footer.addView(play,bp);footer.addView(back,bp);
+        footer.addView(dismiss,new LinearLayout.LayoutParams(su(145),su(37)));
+        content.addView(footer,new LinearLayout.LayoutParams(MATCH,su(49)));
+        back.setId(View.generateViewId());dismiss.setId(View.generateViewId());play.setId(View.generateViewId());
+        play.setNextFocusRightId(back.getId());back.setNextFocusLeftId(play.getId());
+        back.setNextFocusRightId(dismiss.getId());dismiss.setNextFocusLeftId(back.getId());
+        back.setOnClickListener(v->dialog.dismiss());
+        dismiss.setOnClickListener(v->{
+            prefs.edit().putBoolean(item.key,!hidden).apply();dialog.dismiss();
+            renderSearch(searchResultsHost,currentQuery);
+            focusDiscoveryHeader(0);
+            Toast.makeText(this,hidden?"Restored":"Hidden from discovery",Toast.LENGTH_SHORT).show();
+        });
+        dialog.setContentView(card);
+        dialog.setCanceledOnTouchOutside(true);
+        android.view.Window window=dialog.getWindow();
+        if(window!=null){
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.setDimAmount(.72f);
+        }
+        dialog.show();
+        if(window!=null)window.setLayout(width,height);
+        play.requestFocus();
+    }
     private void buildSearch() {
         searchDetailOpen = false;
-        LinearLayout column = pageColumn(); column.addView(pageTitle("Search", "Movies, TV shows and actors."));
+        LinearLayout column = pageColumn();
+        column.setBackgroundColor(0xc007101a);
+        if (!discLive) {
+            for(int i=0;i<discChoice.length;i++) discChoice[i]=Math.max(0,Math.min(
+                    DISC_OPTIONS[i].length-1,prefs.getInt("discovery_filter_"+i,0)));
+        }
         GlassCard panel = glass(18); panel.setFocusable(false); panel.setClickable(false); panel.setPadding(dp(18), dp(4), dp(18), dp(4));
         searchField = new EditText(this) {
             private boolean backHandledBeforeIme;
@@ -1814,22 +2901,35 @@ public final class Home extends Activity {
                 return super.onKeyPreIme(keyCode, event);
             }
         }; searchField.setSingleLine(true); searchField.setTextSize(18);
-        searchField.setTextColor(0xFFF3F3F5); searchField.setHintTextColor(0xAFFFFFFF); searchField.setHint("Search titles or people");
+        searchField.setTextColor(0xFFF3F3F5); searchField.setHintTextColor(0xAFFFFFFF); searchField.setHint(discLive?"Search TMDB titles or people":"Search movies and series");
         searchField.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         searchField.setInputType(android.text.InputType.TYPE_CLASS_TEXT); searchField.setBackgroundColor(Color.TRANSPARENT);
         searchField.setFocusable(true); searchField.setFocusableInTouchMode(true);
-        searchField.setShowSoftInputOnFocus(true);
-        searchField.setOnFocusChangeListener((v, hasFocus) -> { if (hasFocus && !searchKeyboardSuppressed) showSearchKeyboard(); });
+        searchKeyboardSuppressed=true;
+        searchField.setShowSoftInputOnFocus(false);
+        searchField.setOnEditorActionListener((v,action,e)->{
+            if(action!=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) return false;
+            dismissSearchKeyboard(); return true;
+        });
+        searchField.setOnFocusChangeListener((v,on)->{
+            searchField.setBackground(round(on?0x45ffffff:0x15ffffff,dp(12)));
+            if(!on && searchKeyboardOpenRequested) hideSearchKeyboard();
+        });
         searchField.setOnClickListener(v -> activateSearchInput());
         searchField.setOnKeyListener((v, keyCode, event) -> {
+            if(!discLive && keyCode==KeyEvent.KEYCODE_DPAD_DOWN && event.getAction()==KeyEvent.ACTION_DOWN){
+                hideSearchKeyboard(); if(!posterRows.isEmpty())posterRows.get(0).get(0).requestFocus();else if(!titleSearchActive)focusDiscoveryHeader(2);return true;
+            }
             if ((keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
                     && event.getAction() == KeyEvent.ACTION_UP) { activateSearchInput(); return true; }
             return false;
         });
-        panel.addView(searchField, new FrameLayout.LayoutParams(MATCH, MATCH));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(Math.round(getResources().getDisplayMetrics().widthPixels * .47f), dp(54)); p.topMargin = dp(20); column.addView(panel, p);
+        if (discLive) panel.addView(searchField, new FrameLayout.LayoutParams(MATCH, MATCH));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(Math.round(getResources().getDisplayMetrics().widthPixels * .54f), dp(52));
+        if (discLive) column.addView(panel,p);
+        if(!discLive) addDiscoveryControls(column);
         LinearLayout results = new LinearLayout(this); results.setOrientation(LinearLayout.VERTICAL); searchResultsHost = results;
-        LinearLayout.LayoutParams resultsLp = new LinearLayout.LayoutParams(MATCH, 0, 1); resultsLp.topMargin = dp(22);
+        LinearLayout.LayoutParams resultsLp = new LinearLayout.LayoutParams(MATCH, 0, 1); resultsLp.topMargin = dp(discLive?16:2);
         column.addView(results, resultsLp);
         renderSearch(results, "");
         searchField.addTextChangedListener(new TextWatcher() {
@@ -1837,7 +2937,7 @@ public final class Home extends Activity {
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { renderSearch(results, s.toString()); }
             @Override public void afterTextChanged(Editable s) {}
         });
-        addTmdbCreditsFooter(column);
+        if(discLive)addTmdbCreditsFooter(column);
         pageHost.addView(column, new LinearLayout.LayoutParams(MATCH, MATCH));
     }
 
@@ -1846,6 +2946,7 @@ public final class Home extends Activity {
         final String q = query.trim(); currentQuery = q; searchDetailOpen = false;
         if (searchPending != null) mainHandler.removeCallbacks(searchPending);
         host.removeAllViews();
+        if (!discLive) {renderDiscovery(host,q); return;}
         String token = TmdbKeyStore.load(this);
         if (q.isEmpty()) {
             addSearchPrompt(host, "Search TMDB for movies, television and people. Streaming availability is checked separately.");
@@ -1947,8 +3048,9 @@ public final class Home extends Activity {
         LinearLayout credits = new LinearLayout(this); credits.setGravity(Gravity.CENTER_VERTICAL); credits.setFocusable(true); credits.setFocusableInTouchMode(true);
         ImageView logo = new ImageView(this); logo.setImageResource(R.drawable.tmdb_logo); logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
         LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(54), dp(38)); logoLp.rightMargin = dp(10); credits.addView(logo, logoLp);
-        TextView notice = text("Credits · This product uses the TMDB API but is not endorsed or certified by TMDB.", 10, 0xBFFFFFFF, Typeface.create("sans-serif-light", 0));
-        credits.addView(notice, new LinearLayout.LayoutParams(WRAP, WRAP));
+        TextView notice = text("Streaming availability: JustWatch via TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.", 10, 0xBFFFFFFF, Typeface.create("sans-serif-light", 0));
+        notice.setMaxLines(2);credits.addView(notice, new LinearLayout.LayoutParams(0, WRAP, 1));
+        credits.setOnFocusChangeListener((v,on)->credits.setBackground(on?round(0x28ffffff,dp(8)):null));
         credits.setContentDescription("TMDB data credits"); credits.setOnClickListener(v -> showTmdbCredits());
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, dp(42)); lp.topMargin = dp(4); column.addView(credits, lp);
     }
@@ -2104,12 +3206,84 @@ public final class Home extends Activity {
         }
         AlertDialog dialog = builder.create();
         dialog.setOnShowListener(ignored -> input.requestFocus());
-        dialog.show();
+        dialog.show();if(!firstRun)animateSettingsDialog(dialog);
+    }
+
+    private ImageView settingsBlur;
+    private int settingsEpoch;
+    private void updateSettingsBlur(){
+        int ticket=++settingsEpoch;
+        if(settingsBlur!=null){root.removeView(settingsBlur);settingsBlur=null;}
+        if(!"settings".equals(page)||!(wallpaperView.getDrawable() instanceof android.graphics.drawable.BitmapDrawable))return;
+        Bitmap source=((android.graphics.drawable.BitmapDrawable)wallpaperView.getDrawable()).getBitmap();
+        WALLPAPER_BLUR_EXECUTOR.execute(()->{
+            try{
+                Bitmap low=Bitmap.createBitmap(256,144,Bitmap.Config.ARGB_8888);
+                float ratio=Math.max(256f/source.getWidth(),144f/source.getHeight());
+                float x=(256-source.getWidth()*ratio)/2,y=(144-source.getHeight()*ratio)/2;
+                new Canvas(low).drawBitmap(source,null,new RectF(x,y,256-x,144-y),new Paint(Paint.FILTER_BITMAP_FLAG));
+                boxBlur(low,4);
+                mainHandler.post(()->{
+                    if(ticket!=settingsEpoch||!"settings".equals(page)||isDestroyed()||isFinishing())return;
+                    settingsBlur=new ImageView(this);settingsBlur.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    settingsBlur.setImageBitmap(low);shadePhoto(settingsBlur,slideShade);
+                    root.addView(settingsBlur,root.indexOfChild(wallpaperView)+1,new FrameLayout.LayoutParams(MATCH,MATCH));
+                });
+            }catch(RuntimeException|OutOfMemoryError ignored){}
+        });
+    }
+    private final android.view.animation.DecelerateInterpolator settingsEase=new android.view.animation.DecelerateInterpolator(1.6f);
+    private void enterSettings(View view){
+        view.setScaleX(.94f);view.setScaleY(.91f);view.setAlpha(0f);
+        view.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(190).setInterpolator(settingsEase).start();
+    }
+    private void animateSettingsDialog(android.app.Dialog dialog){
+        if(dialog.getWindow()!=null)enterSettings(dialog.getWindow().getDecorView());
+    }
+    private void focusSetting(View v,boolean focused){
+        v.animate().alpha(focused?1f:.78f).translationX(focused?su(3):0)
+            .setDuration(140).setInterpolator(settingsEase).start();
+    }
+    // Draw in content coordinates so a scrolling menu and its highlight move together.
+    private final class SlidingSettings extends LinearLayout{
+        final RectF shown=new RectF(),start=new RectF(),goal=new RectF();
+        final android.graphics.Rect bounds=new android.graphics.Rect();
+        final Paint highlight=new Paint(Paint.ANTI_ALIAS_FLAG);
+        long since;
+        final boolean gallery;
+        SlidingSettings(boolean tiles){super(Home.this);gallery=tiles;}
+        @Override protected void dispatchDraw(Canvas canvas){
+            super.dispatchDraw(canvas);
+            View focus=findFocus();
+            if(focus==null||focus==this||focus.getWidth()==0){shown.setEmpty();return;}
+            bounds.set(0,0,focus.getWidth(),focus.getHeight());
+            offsetDescendantRectToMyCoords(focus,bounds);
+            long now=android.os.SystemClock.uptimeMillis();
+            if(shown.isEmpty()){
+                goal.set(bounds);shown.set(goal);start.set(goal);since=now-165;
+            }else if(goal.left!=bounds.left||goal.top!=bounds.top||goal.right!=bounds.right||goal.bottom!=bounds.bottom){
+                start.set(shown);goal.set(bounds);since=now;
+            }
+            float t=settingsEase.getInterpolation(Math.min(1f,(now-since)/165f));
+            shown.set(start.left+(goal.left-start.left)*t,start.top+(goal.top-start.top)*t,
+                start.right+(goal.right-start.right)*t,start.bottom+(goal.bottom-start.bottom)*t);
+            if(now-since<165)postInvalidateOnAnimation();
+            float r=dp(gallery?15:13);
+            highlight.setStyle(Paint.Style.FILL);highlight.setColor(gallery?0x12ffffff:0x35ffffff);
+            canvas.drawRoundRect(shown,r,r,highlight);
+            if(gallery){
+                highlight.setStyle(Paint.Style.STROKE);highlight.setStrokeWidth(dp(2));highlight.setColor(Color.WHITE);
+                canvas.drawRoundRect(shown,r,r,highlight);
+            }
+        }
+        @Override public void requestChildFocus(View child,View focused){super.requestChildFocus(child,focused);invalidate();}
+        @Override public void clearChildFocus(View child){super.clearChildFocus(child);invalidate();}
     }
 
     private void buildSettings() {
-        LinearLayout column = pageColumn(); column.addView(pageTitle("Settings", "A few thoughtful ways to make this home yours."));
-        LinearLayout list = new LinearLayout(this); list.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout column = pageColumn(); column.addView(pageTitle("Settings", "Personalise your home screen"));
+        column.setBackgroundColor(0x67000000);
+        LinearLayout list = new SlidingSettings(false); list.setOrientation(LinearLayout.VERTICAL);
         LinearLayout body = new LinearLayout(this);
         body.setClipChildren(false);
         list.setClipChildren(false);
@@ -2123,7 +3297,8 @@ public final class Home extends Activity {
         sample.setOrientation(LinearLayout.VERTICAL);
         sample.setGravity(Gravity.CENTER);
         sample.setPadding(dp(14), dp(14), dp(14), dp(8));
-        sample.setBackground(round(0x28081420, dp(18)));
+        sample.setBackground(themePanel(false,18));
+        themedPanels.add(sample);
         FrameLayout.LayoutParams panel = new FrameLayout.LayoutParams(dp(312), WRAP, Gravity.CENTER);
         panel.bottomMargin = dp(9);
         previewHost.addView(sample, panel);
@@ -2140,17 +3315,22 @@ public final class Home extends Activity {
         sample.addView(examplesRow, new LinearLayout.LayoutParams(MATCH, WRAP));
         addSettingsAction(list, "Greeting name", "Choose the name shown on your home screen", "R", () -> promptForGreetingName(false));
         addSettingsAction(list, "App Animation", getAnimationProfileDescription(), "▶", this::showAnimationProfilePicker);
-        addSettingsAction(list, "Icon Style", STYLES[iconStyle], "●", () ->
-            new AlertDialog.Builder(this).setTitle("Icon Style")
-                .setSingleChoiceItems(STYLES, iconStyle, (dialog, which) -> {
-                    iconStyle = which;
-                    prefs.edit().putInt("icon_style", which).apply();
-                    readTransparency();
-                    dialog.dismiss();
-                    showPage("settings");
-                }).show());
+        addSettingsAction(list, "Icon Style", STYLES[iconStyle], "●", () -> {
+            PhotoMenu choice=new PhotoMenu("Icon Style");
+            for(int j=0;j<STYLES.length;j++){
+                int which=j;
+                choice.row(STYLES[which],which==iconStyle?"✓":"",()->{
+                    iconStyle=which;
+                    prefs.edit().putInt("icon_style",which).apply();
+                    readTransparency();refreshGlass(root);
+                    choice.box.dismiss();showPage("settings");
+                    pageHost.post(()->{if(backgroundAction!=null)((LinearLayout)backgroundAction.getParent()).getChildAt(2).requestFocus();});
+                });
+            }
+            choice.open(iconStyle);
+        });
         android.widget.SeekBar slider = new android.widget.SeekBar(this);
-        slider.setMax(18);
+        themeMeter=slider;slider.setMax(18);
         slider.setProgress(transparency / 5);
         slider.setFocusable(false);
         slider.setThumbTintList(android.content.res.ColorStateList.valueOf(luminous));
@@ -2173,12 +3353,14 @@ public final class Home extends Activity {
                 prefs.edit().putInt("glass_" + iconStyle, transparency).apply();
                 slider.setProgress(transparency / 5);
                 value.setText(transparency + "%");
-                for (int i=0; i<examplesRow.getChildCount(); i++) examplesRow.getChildAt(i).invalidate();
+                refreshGlass(root);
             }
             return true;
         });
-        addSettingsAction(list, "Background", "Choose a photo from your Fire TV folder", "◐", () -> showPage("background"));
+        addSettingsAction(list, "Background", "Gallery, slideshow and adaptive colours", "◐", () -> photoSettings(0));
+        backgroundAction=list.getChildAt(list.getChildCount()-1);
         addSettingsAction(list, "Amazon Home", "Return to the original Fire TV home screen", "⌂", this::openAmazonHome);
+        enterSettings(body);
         pageHost.addView(column, new LinearLayout.LayoutParams(MATCH, MATCH));
     }
 
@@ -2192,16 +3374,20 @@ public final class Home extends Activity {
 
     private void showAnimationProfilePicker() {
         final String[] options = {"Current — counterflow focus effect", "Previous — orbit tilt and lift"};
-        new AlertDialog.Builder(this)
-                .setTitle("App Animation")
-                .setSingleChoiceItems(options, isClassicAnimationProfile() ? 1 : 0, (dialog, index) -> {
-                    prefs.edit().putBoolean(ANIMATION_PROFILE_KEY, index == 1).apply();
-                    dialog.dismiss();
-                    Toast.makeText(this, index == 1 ? "Previous orbit animation selected" : "Current focus animation selected", Toast.LENGTH_SHORT).show();
-                    mainHandler.post(() -> { if ("settings".equals(page)) showPage("settings"); });
-                })
-                .setNegativeButton("Close", null)
-                .show();
+        PhotoMenu menu=new PhotoMenu("App Animation");
+        int current=isClassicAnimationProfile()?1:0;
+        for(int i=0;i<options.length;i++){
+            int index=i;
+            menu.row(options[i],index==current?"✓":"",()->{
+                prefs.edit().putBoolean(ANIMATION_PROFILE_KEY,index==1).apply();
+                menu.box.dismiss();
+                if("settings".equals(page)){
+                    showPage("settings");
+                    pageHost.post(()->{if(backgroundAction!=null)((LinearLayout)backgroundAction.getParent()).getChildAt(1).requestFocus();});
+                }
+            });
+        }
+        menu.open(current);
     }
 
     private void readTransparency() {
@@ -2210,42 +3396,635 @@ public final class Home extends Activity {
 
     private int getFocusEffectColor() { return accent; }
 
-    private void updatePalette(String key) {
-        if (!(wallpaperView.getDrawable() instanceof android.graphics.drawable.BitmapDrawable)) return;
-        WallpaperPalette palette = palettes.get(key);
-        if (palette == null) {
-            Bitmap b = ((android.graphics.drawable.BitmapDrawable) wallpaperView.getDrawable()).getBitmap();
-            float[] hsv = new float[3];
-            float[] votes = new float[24];
-            float total = 0, light = 0;
-            int peak = 0;
-            for (int y=0; y<24; y++) for (int x=0; x<40; x++) {
-                int pixel = b.getPixel(x*b.getWidth()/40, y*b.getHeight()/24);
-                light += .2126f*Color.red(pixel) + .7152f*Color.green(pixel) + .0722f*Color.blue(pixel);
-                Color.colorToHSV(pixel, hsv);
-                int bin = Math.round(hsv[0]/15) % 24;
-                float weight = hsv[1]*hsv[2];
-                total += weight;
-                votes[bin] += weight;
-                if (votes[bin] > votes[peak]) peak = bin;
+    // Give the outer background more influence than bright subjects in the centre.
+    private int[] extracted = {0xffcad6df};
+    private int slideShade;
+    private static int[] backdropColors(int[] pixels) {
+        float[] votes = new float[24], hsv = new float[3];
+        for(int i=0;i<pixels.length;i++){
+            int x=i%40, y=i/40;
+            Color.colorToHSV(pixels[i],hsv);
+            if(hsv[1]<.12f || hsv[2]<.065f) continue;
+            int bin=Math.round(hsv[0]/15f)%24;
+            float weight=(x<5||x>=35||y<4||y>=20 ? 4f : 1f)
+                * Math.min(1f,hsv[1]*2f)*Math.min(1f,hsv[2]*6f);
+            // A quiet region spanning several samples is better evidence of the backdrop
+            // than highlights or patterned foreground objects.
+            int consistent=0;
+            for(int dy=-2;dy<=2;dy++)for(int dx=-2;dx<=2;dx++){
+                if(x+dx<0||x+dx>=40||y+dy<0||y+dy>=24)continue;
+                int a=pixels[i],b=pixels[i+dy*40+dx];
+                if(Math.abs((a>>16&255)-(b>>16&255))+Math.abs((a>>8&255)-(b>>8&255))
+                     +Math.abs((a&255)-(b&255))<40)consistent++;
             }
-            int tint = Color.HSVToColor(new float[]{peak*15f, Math.min(.55f,total/150f), .84f});
-            // Limit bright wallpaper luminance behind the white clock, controls and transparent tiles.
-            int shade = Math.round(255f * Math.max(0f, 1f - 108f / Math.max(1f, light / 960f)));
-            palettes.put(key, palette = new WallpaperPalette(tint, shade));
+            weight*=.2f+consistent*consistent/55f;
+            votes[bin]+=weight;
+            votes[(bin+23)%24]+=weight*.35f;
+            votes[(bin+1)%24]+=weight*.35f;
         }
-        if (palette.shade == 0) wallpaperView.clearColorFilter();
-        else wallpaperView.setColorFilter(Color.argb(palette.shade,0,0,0), android.graphics.PorterDuff.Mode.SRC_ATOP);
-        int color = palette.tint;
-        accent = color;
-        glassBase = Color.rgb(Color.red(color)/5, Color.green(color)/5, Color.blue(color)/5);
-        luminous = Color.rgb(164+Color.red(color)/3,164+Color.green(color)/3,164+Color.blue(color)/3);
+        int[] colors=new int[4]; int count=0;
+        while(count<3){
+            int best=0;
+            for(int j=1;j<24;j++) if(votes[j]>votes[best]) best=j;
+            if(votes[best]<12) break;
+            colors[count++]=Color.HSVToColor(new float[]{best*15f,.74f,.94f});
+            for(int d=-2;d<=2;d++) votes[(best+d+24)%24]=0;
+        }
+        colors[count++]=0xffdbe3eb;
+        return Arrays.copyOf(colors,count);
+    }
+    private int themeTint(){
+        int c=prefs.getInt("tone."+selectedWallpaper(),extracted[0]);
+        if(!prefs.getBoolean("adaptive",true)) c=prefs.getInt("fixedTint",0xffdae1ec);
+        float[] hsv=new float[3];Color.colorToHSV(c,hsv);
+        hsv[1]=Math.min(.85f,hsv[1]*prefs.getInt("strength",65)/100f);
+        hsv[2]=Math.max(.8f,hsv[2]);
+        return Color.HSVToColor(hsv);
+    }
+    private void updatePalette(String key){
+        if(!(wallpaperView.getDrawable() instanceof android.graphics.drawable.BitmapDrawable)) return;
+        Bitmap b=((android.graphics.drawable.BitmapDrawable)wallpaperView.getDrawable()).getBitmap();
+        int[] pixels=new int[960];float light=0;
+        for(int i=0;i<960;i++){
+            int c=pixels[i]=b.getPixel((i%40)*b.getWidth()/40,(i/40)*b.getHeight()/24);
+            light+=.2126f*Color.red(c)+.7152f*Color.green(c)+.0722f*Color.blue(c);
+        }
+        extracted=backdropColors(pixels);
+        slideShade=Math.round(255f*Math.max(0f,1f-108f/Math.max(1f,light/960f)));
+        shadePhoto(wallpaperView,slideShade);if("settings".equals(page))updateSettingsBlur();
+        applyTint(themeTint());
+    }
+    private void shadePhoto(ImageView view,int amount){
+        if(amount==0) view.clearColorFilter();
+        else view.setColorFilter(Color.argb(amount,0,0,0),android.graphics.PorterDuff.Mode.SRC_ATOP);
+    }
+    private void applyTint(int color){
+        accent=color;
+        glassBase=Color.rgb(Color.red(color)/5,Color.green(color)/5,Color.blue(color)/5);
+        luminous=Color.rgb(164+Color.red(color)/3,164+Color.green(color)/3,164+Color.blue(color)/3);
         refreshGlass(root);
     }
 
+    private static final int[] seconds={30,60,300,900,1800,3600,86400};
+    private static final int[] fadeMs={500,1000,1500,2000,3000};
+    private static final String[] periods={"Any time","Morning   06–12","Afternoon   12–17","Evening   17–22","Night   22–06"};
+    private int period(){
+        if(!prefs.getBoolean("schedule",false))return 0;
+        int h=Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
+        return h<6||h>=22?4:h<12?1:h<17?2:3;
+    }
+    private List<String> collection(){
+        List<String> names=new ArrayList<>();names.add(BUILTIN);
+        File[] files=wallpaperDir().listFiles();
+        if(files!=null){
+            Arrays.sort(files,(a,b)->a.getName().compareToIgnoreCase(b.getName()));
+            for(File f:files) if(isImage(f)&&!BUILTIN.equalsIgnoreCase(f.getName())) names.add(f.getName());
+        }
+        return names;
+    }
+    private List<String> chosenSlides(int p){
+        List<String> all=collection();
+        for(int slot:new int[]{p,0}){
+            java.util.Set<String> picks=prefs.getStringSet("picks"+slot,null);
+            if(picks==null)continue;
+            List<String> available=new ArrayList<>(all);
+            available.retainAll(picks);
+            if(!available.isEmpty())return available;
+        }
+        return all;
+    }
+    private long dueAt,lastInput,awayAt;
+    private int lastPeriod=-1;
+    private ImageView previousPhoto;
+    private ValueAnimator photoFade;
+    private boolean slideBusy;
+    private long nowSlide(){return android.os.SystemClock.elapsedRealtime();}
+    private boolean slideReady(){
+        return !homeHasPaused && "home".equals(page) && hasWindowFocus() &&
+            !homeAllAppsExpanded && !movingMainRowApp && homeViewportAnimator==null && nowSlide()-lastInput>3500;
+    }
+    private void armSlide(){
+        mainHandler.removeCallbacks(slideTick);
+        dueAt=nowSlide()+1000L*seconds[prefs.getInt("interval",2)];
+        if(!homeHasPaused&&prefs.getBoolean("slides",false))mainHandler.postDelayed(slideTick,1200);
+    }
+    private final Runnable slideTick=new Runnable(){
+        public void run(){
+            if(homeHasPaused||!prefs.getBoolean("slides",false))return;
+            int p=period();
+            if(slideReady()&&!slideBusy&&wallpaperLoadingKey==null&&photoFade==null){
+                if(lastPeriod!=p||nowSlide()>=dueAt){
+                    boolean boundary=lastPeriod!=p;
+                    lastPeriod=p;
+                    if(!boundary||nowSlide()>=dueAt||!chosenSlides(p).contains(selectedWallpaper())) advancePhoto(false);
+                }
+            }
+            mainHandler.postDelayed(this,Math.min(15000L,Math.max(1500L,dueAt-nowSlide())));
+        }
+    };
+    private void resumeSlides(boolean returning){
+        long saved=dueAt;
+        armSlide();
+        if(returning&&awayAt!=0){
+            dueAt=prefs.getBoolean("onReturn",true)&&nowSlide()-awayAt>3000?
+                nowSlide()+2000:saved+nowSlide()-awayAt;
+        }
+    }
+    private static List<String> playOrder(List<String> pool,String current,boolean shuffle,HashSet<String> seen){
+        List<String> queue=new ArrayList<>(pool);
+        if(shuffle){
+            seen.retainAll(pool);seen.add(current);
+            queue.removeAll(seen);
+            if(queue.isEmpty()){
+                seen.clear();queue.addAll(pool);
+            }
+            Collections.shuffle(queue);
+        }else Collections.rotate(queue,-(queue.indexOf(current)+1));
+        queue.remove(current);
+        return queue;
+    }
+    private void advancePhoto(boolean manual){
+        if(slideBusy||wallpaperLoadingKey!=null)return;
+        finishSlide();
+        int p=period();
+        String seenKey="slideSeen"+p;
+        HashSet<String> seen=new HashSet<>(prefs.getStringSet(seenKey,Collections.<String>emptySet()));
+        List<String> queue=playOrder(chosenSlides(p),selectedWallpaper(),prefs.getBoolean("shuffle",true),seen);
+        dueAt=nowSlide()+1000L*seconds[prefs.getInt("interval",2)];
+        if(queue.isEmpty()){
+            if(manual)Toast.makeText(this,"Select another wallpaper to rotate",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        slideBusy=true;
+        int ticket=++wallpaperImageGeneration;
+        int w=getResources().getDisplayMetrics().widthPixels,h=getResources().getDisplayMetrics().heightPixels;
+        File folder=wallpaperDir();
+        WALLPAPER_IMAGE_EXECUTOR.execute(()->{
+            for(String name:queue){
+                File f=new File(folder,name);
+                Bitmap loaded=null;
+                if(!BUILTIN.equals(name)){
+                    try {loaded=decodeImage(f,w,h);}
+                    catch(RuntimeException|OutOfMemoryError bad){continue;}
+                    if(loaded==null)continue;
+                }
+                final Bitmap image=loaded;
+                mainHandler.post(()->{
+                    if(ticket!=wallpaperImageGeneration)return;
+                    slideBusy=false;
+                    if(!manual&&(!slideReady()||!prefs.getBoolean("slides",false)||period()!=p)){
+                        dueAt=nowSlide()+1500;return;
+                    }
+                    seen.add(name);
+                    prefs.edit().putStringSet(seenKey,seen).putString("wallpaper",name).apply();
+                    renderSlide(image,name);
+                    if(manual)Toast.makeText(this,BUILTIN.equals(name)?"Doom":name,Toast.LENGTH_SHORT).show();
+                });
+                return;
+            }
+            mainHandler.post(()->{
+                if(ticket!=wallpaperImageGeneration)return;
+                slideBusy=false;
+                prefs.edit().remove(seenKey).apply();
+                if(manual)Toast.makeText(this,"No readable images in this selection",Toast.LENGTH_SHORT).show();
+            });
+        });
+    }
+    private void finishSlide(){
+        if(photoFade!=null)photoFade.end();
+    }
+    private void renderSlide(Bitmap image,String name){
+        int mode=prefs.getInt("transition",2),before=accent;
+        if(wallpaperView.getDrawable()==null||wallpaperView.getDrawable().getConstantState()==null)mode=0;
+        final int effect=mode;
+        if(mode!=0){
+            previousPhoto=new ImageView(this);
+            previousPhoto.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            previousPhoto.setImageDrawable(wallpaperView.getDrawable().getConstantState().newDrawable(getResources()).mutate());
+            shadePhoto(previousPhoto,slideShade);
+            root.addView(previousPhoto,root.indexOfChild(wallpaperView)+1,new FrameLayout.LayoutParams(MATCH,MATCH));
+        }
+        if(image==null)wallpaperView.setImageResource(R.drawable.doom);
+        else wallpaperView.setImageBitmap(image);
+        wallpaperRenderKey=image==null?BUILTIN:null;
+        updatePalette(name);
+        if(mode==0)return;
+        int after=accent;
+        applyTint(before);
+        if(mode==1)wallpaperView.setAlpha(0f);
+        photoFade=ValueAnimator.ofFloat(0f,1f);
+        photoFade.setDuration(fadeMs[prefs.getInt("fadeTime",2)]);
+        android.animation.ArgbEvaluator blend=new android.animation.ArgbEvaluator();
+        photoFade.addUpdateListener(a->{
+            float t=(Float)a.getAnimatedValue();
+            previousPhoto.setAlpha(effect==1?Math.max(0,1-2*t):1-t);
+            if(effect==1)wallpaperView.setAlpha(Math.max(0,2*t-1));
+            int step=Math.round(t*24);
+            int tint=(Integer)blend.evaluate(step/24f,before,after);
+            if(tint!=accent)applyTint(tint);
+        });
+        photoFade.addListener(new android.animation.AnimatorListenerAdapter(){
+            @Override public void onAnimationEnd(android.animation.Animator a){
+                root.removeView(previousPhoto);previousPhoto=null;photoFade=null;
+                wallpaperView.setAlpha(1f);applyTint(after);
+            }
+        });
+        photoFade.start();
+    }
+
+    private View backgroundAction;
+    private final List<View> themedPanels=new ArrayList<>();
+    private android.widget.SeekBar themeMeter;
+    private GradientDrawable themePanel(boolean focused,int radius){
+        int base=focused&&iconStyle==1?iconGlassFocusColor():glassBase;
+        int alpha=Math.round(2.55f*(100-transparency));
+        GradientDrawable panel=round((base&0xffffff)|(alpha<<24),dp(radius));
+        panel.setStroke(dp(focused?2.5f:1.3f),((focused?luminous:accent)&0xffffff)
+            |(focused?0xff000000:iconStyle==2?0xa0000000:0x65000000));
+        return panel;
+    }
+    private void updateSettingsTheme(){
+        for(View v:themedPanels){
+            v.setBackground(themePanel(false,18));
+            if(v instanceof GlassCard)((GlassCard)v).setAmbientColor(accent);
+        }
+        if(themeMeter!=null){
+            themeMeter.setThumbTintList(android.content.res.ColorStateList.valueOf(luminous));
+            themeMeter.setProgressTintList(android.content.res.ColorStateList.valueOf(accent));
+        }
+        if(wallMenu!=null&&wallMenu.box.isShowing())wallMenu.paintRows();
+    }
+    private android.graphics.drawable.Drawable menuSurface(){
+        return new android.graphics.drawable.LayerDrawable(new android.graphics.drawable.Drawable[]{
+            round(0x9c06080d,dp(22)),themePanel(false,22)});
+    }
+    private PhotoMenu wallMenu;
+    private final class PhotoMenu {
+        final android.app.Dialog box=new android.app.Dialog(Home.this,android.R.style.Theme_Material_Dialog_NoActionBar);
+        final LinearLayout rows=new SlidingSettings(false);
+        final ScrollView scroller=new ScrollView(Home.this);
+        final String title;
+        boolean slidesPanel;
+        LinearLayout surface;
+        void paintRows(){
+            surface.setBackground(menuSurface());
+            for(int i=0;i<rows.getChildCount();i++){
+                View row=rows.getChildAt(i);row.setBackground(themePanel(false,13));
+            }
+        }
+        PhotoMenu(String label){
+            title=label;
+            rows.setOrientation(LinearLayout.VERTICAL);
+            scroller.addView(rows);
+            scroller.setVerticalScrollBarEnabled(false);
+            LinearLayout body=new LinearLayout(Home.this);
+            body.setOrientation(LinearLayout.VERTICAL);
+            surface=body;body.setBackground(menuSurface());body.setPadding(dp(22),dp(16),dp(22),dp(16));
+            body.addView(text(title,23,Color.WHITE,Typeface.DEFAULT_BOLD),new LinearLayout.LayoutParams(MATCH,dp(44)));
+            body.addView(scroller,new LinearLayout.LayoutParams(MATCH,WRAP));
+            box.setContentView(body);
+        }
+        void row(String label,String value,Runnable action){
+            TextView line=text(label,16,Color.WHITE,Typeface.DEFAULT);
+            line.setGravity(Gravity.CENTER_VERTICAL);
+            line.setSingleLine(true);
+            line.setPadding(dp(14),0,dp(14),0);
+            line.setFocusable(true);
+            line.setText(value.isEmpty()?label:label+"     ·     "+value);
+            disablePlatformFocusHighlight(line);line.setAlpha(.78f);line.setBackground(themePanel(false,13));line.setShadowLayer(dp(3),0,1,Color.BLACK);
+            line.setOnFocusChangeListener((v,f)->{
+                line.setTextColor(f?luminous:Color.WHITE);
+                focusSetting(line,f);
+            });
+            line.setOnClickListener(v->action.run());
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(MATCH,dp(43));lp.bottomMargin=dp(5);
+            rows.addView(line,lp);
+        }
+        void toggle(String label,String key,boolean def){
+            boolean on=prefs.getBoolean(key,def);
+            row(label,on?"On":"Off",()->{
+                prefs.edit().putBoolean(key,!on).apply();
+                if(key.equals("adaptive"))applyTint(themeTint());
+                if(key.equals("schedule")||key.equals("slides"))lastPeriod=-1;
+                reload();
+            });
+        }
+        void reload(){
+            int pos=rows.indexOfChild(rows.getFocusedChild());
+            box.dismiss();armSlide();if(slidesPanel)slideSettings(Math.max(0,pos));else photoSettings(Math.max(0,pos));
+        }
+        void option(String label,String key,int def,String... options){
+            int idx=prefs.getInt(key,def);
+            row(label,options[idx],()->{
+                PhotoMenu choice=new PhotoMenu(label);
+                for(int j=0;j<options.length;j++){
+                    int i=j;
+                    choice.row(options[i],i==idx?"✓":"",()->{
+                        prefs.edit().putInt(key,i).apply();choice.box.dismiss();reload();
+                    });
+                }
+                choice.open(idx);
+            });
+        }
+        void open(int pos){
+            box.getWindow().setWindowAnimations(0);box.show();enterSettings(surface);
+            box.getWindow().setDimAmount(.74f);
+            box.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            box.getWindow().setLayout(Math.min(dp(535),getResources().getDisplayMetrics().widthPixels*9/10),WRAP);
+            rows.getChildAt(Math.min(pos,rows.getChildCount()-1)).requestFocus();
+        }
+    }
+    private void photoSettings(int pos){
+        warmTiles();
+        PhotoMenu m=new PhotoMenu("Wallpaper & theme");
+        m.row("Browse & transfer","Gallery",()->{m.box.dismiss();showPage("background");});
+        wallMenu=m;
+        m.box.setOnDismissListener(d->{if(wallMenu==m)wallMenu=null;});
+        m.row("Slideshow",prefs.getBoolean("slides",false)?"On   ›":"Off   ›",()->{m.box.dismiss();slideSettings(0);});
+        m.toggle("Adaptive theme","adaptive",true);
+        m.row(prefs.getBoolean("adaptive",true)?"This wallpaper’s colour":"Fixed colour","Choose",this::pickTone);
+        m.row("Colour intensity","Adjust",this::adjustStrength);
+        m.open(pos);
+    }
+    private void slideSettings(int pos){
+        PhotoMenu m=new PhotoMenu("Slideshow");
+        m.slidesPanel=true;
+        m.box.setOnCancelListener(d->{if("settings".equals(page)&&!isFinishing())photoSettings(1);});
+        m.toggle("Automatic rotation","slides",false);
+        m.row("Choose wallpapers","Select photos",()->pickSlides(0));
+        if(prefs.getBoolean("slides",false)){
+            m.option("Change every","interval",2,"30 seconds","1 minute","5 minutes","15 minutes","30 minutes","1 hour","Daily");
+            m.toggle("Shuffle without repeats","shuffle",true);
+            m.option("Transition","transition",2,"Instant","Fade through black","Crossfade");
+            if(prefs.getInt("transition",2)!=0)m.option("Duration","fadeTime",2,"0.5 s","1 s","1.5 s","2 s","3 s");
+            m.toggle("Change on return Home","onReturn",true);
+            m.toggle("Time of day collections","schedule",false);
+            if(prefs.getBoolean("schedule",false)){
+                for(int i=1;i<=4;i++){
+                    final int slot=i;
+                    m.row(periods[i],"Select photos",()->pickSlides(slot));
+                }
+            }
+            m.row("Next wallpaper","Show on Home",()->{
+                m.box.dismiss();showPage("home");advancePhoto(true);
+            });
+        }
+        m.open(pos);
+    }
+    private void adjustStrength(){
+        android.widget.SeekBar bar=new android.widget.SeekBar(this);
+        bar.setMax(100);bar.setKeyProgressIncrement(5);bar.setProgress(prefs.getInt("strength",65));
+        AlertDialog d=new AlertDialog.Builder(this).setTitle("Colour intensity   "+bar.getProgress()+"%")
+            .setView(bar).setPositiveButton("Done",null).create();
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener(){
+            public void onProgressChanged(android.widget.SeekBar v,int n,boolean user){
+                d.setTitle("Colour intensity   "+n+"%");
+                prefs.edit().putInt("strength",n).apply();applyTint(themeTint());
+            }
+            public void onStartTrackingTouch(android.widget.SeekBar v){}
+            public void onStopTrackingTouch(android.widget.SeekBar v){}
+        });
+        d.show();animateSettingsDialog(d);bar.requestFocus();
+    }
+    private void pickTone(){
+        boolean auto=prefs.getBoolean("adaptive",true);
+        String key=auto?"tone."+selectedWallpaper():"fixedTint";
+        PhotoMenu m=new PhotoMenu(auto?"Current wallpaper":"Fixed theme");
+        m.row(auto?"Automatic":"Default","",()->{
+            prefs.edit().remove(key).apply();applyTint(themeTint());m.box.dismiss();
+        });
+        for(int color:extracted){
+            String hex=String.format(Locale.US,"#%06X",color&0xffffff);
+            m.row(hex,prefs.getInt(key,0)==color?"Selected":"",()->{
+                prefs.edit().putInt(key,color).apply();applyTint(themeTint());m.box.dismiss();
+            });
+            TextView t=(TextView)m.rows.getChildAt(m.rows.getChildCount()-1);
+            GradientDrawable chip=round(color,dp(12));chip.setBounds(0,0,dp(28),dp(24));
+            t.setCompoundDrawables(chip,null,null,null);t.setCompoundDrawablePadding(dp(12));
+        }
+        m.row("Custom colour","#RRGGBB",()->{
+            android.widget.EditText field=new android.widget.EditText(this);field.setHint("#75B99A");
+            AlertDialog custom=new AlertDialog.Builder(this).setTitle("Enter a hex colour").setView(field)
+              .setPositiveButton("Save",(d,i)->{
+                String s=field.getText().toString().trim();
+                if(!s.matches("#?[0-9A-Fa-f]{6}")){Toast.makeText(this,"Use six hex digits",Toast.LENGTH_SHORT).show();return;}
+                prefs.edit().putInt(key,Color.parseColor(s.startsWith("#")?s:"#"+s)).apply();
+                applyTint(themeTint());m.box.dismiss();
+              }).setNegativeButton("Cancel",null).show();animateSettingsDialog(custom);
+        });
+        m.open(0);
+    }
+    private void pickSlides(int slot){ new SlidePicker(slot).open(); }
+
+    private final class SlidePicker {
+        final int slot;
+        final String key;
+        final List<String> items=collection();
+        final HashSet<String> checked;
+        final android.app.Dialog box=new android.app.Dialog(Home.this,android.R.style.Theme_Material_NoActionBar_Fullscreen){
+            @Override public void onBackPressed(){finishSelection();}
+        };
+        final TextView count=text("",15,luminous,Typeface.DEFAULT_BOLD);
+        final TextView hint=text("",14,0xffdfE4ea,Typeface.DEFAULT);
+        final FrameLayout[] cards=new FrameLayout[8];
+        final ImageView[] photos=new ImageView[8];
+        final TextView[] ticks=new TextView[8], status=new TextView[8];
+        final LinearLayout actions=new LinearLayout(Home.this);
+        int offset;
+        boolean inherit;
+        SlidePicker(int p){
+            slot=p;key="picks"+p;
+            inherit=!prefs.contains(key);
+            checked=new HashSet<>(prefs.getStringSet(key,new HashSet<>(p==0?items:chosenSlides(0))));
+            checked.retainAll(items);
+        }
+        void persist(){
+            if(checked.isEmpty())return;
+            android.content.SharedPreferences.Editor edit=prefs.edit().remove("slideSeen"+slot);
+            if(inherit)edit.remove(key);
+            else edit.putStringSet(key,new HashSet<>(checked));
+            if(slot==0)for(int i=1;i<=4;i++)if(!prefs.contains("picks"+i))edit.remove("slideSeen"+i);
+            edit.apply();lastPeriod=-1;
+        }
+        void finishSelection(){
+            if(checked.isEmpty())Toast.makeText(Home.this,"Previous selection kept",Toast.LENGTH_SHORT).show();
+            box.dismiss();
+        }
+        void button(String title,Runnable run){
+            TextView b=text(title,15,Color.WHITE,Typeface.DEFAULT_BOLD);
+            b.setGravity(Gravity.CENTER);b.setSingleLine(true);b.setFocusable(true);
+            b.setOnClickListener(v->run.run());
+            b.setBackground(themePanel(false,14));
+            b.setOnFocusChangeListener((v,f)->{
+                focusSetting(b,f);
+                b.setTextColor(f?luminous:Color.WHITE);
+            });
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,MATCH,1);lp.setMargins(dp(5),0,dp(5),0);
+            actions.addView(b,lp);
+        }
+        void updateMarks(){
+            count.setText(checked.size()+" of "+items.size()+" selected     ·     "+(offset/8+1)+" / "+((items.size()+7)/8));
+            hint.setText(checked.isEmpty()?"Select a photo or undo to keep the last selection":
+                "OK to select    ·    Hold OK to preview    ·    Back saves");
+            for(int i=0;i<8&&offset+i<items.size();i++){
+                boolean selected=checked.contains(items.get(offset+i));
+                ticks[i].setText(selected?"✓":"");
+                ticks[i].setTextColor(Color.BLACK);
+                GradientDrawable circle=round(selected?luminous:0x88000000,dp(15));
+                circle.setStroke(dp(1.5f),selected?accent:0xdcffffff);
+                ticks[i].setBackground(circle);
+                photos[i].setAlpha(selected?1f:.49f);
+                cards[i].setContentDescription(items.get(offset+i)+(selected?", selected":", excluded"));
+            }
+        }
+        void display(int pageIndex){
+            offset=8*pageIndex;
+            for(int i=0;i<8;i++){
+                boolean present=offset+i<items.size();
+                cards[i].setVisibility(present?View.VISIBLE:View.INVISIBLE);
+                photos[i].setTag(null);photos[i].setImageDrawable(null);
+                if(!present)continue;
+                String name=items.get(offset+i);
+                status[i].setText("Loading…");
+                fetchTile(photos[i],status[i],name);
+            }
+            updateMarks();
+            cards[0].requestFocus();
+        }
+        void preview(String name,ImageView thumb){
+            android.app.Dialog full=new android.app.Dialog(Home.this,android.R.style.Theme_Material_NoActionBar_Fullscreen);
+            ImageView view=new ImageView(Home.this);view.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            view.setImageDrawable(thumb.getDrawable());
+            view.setFocusable(true);view.setOnClickListener(v->full.dismiss());
+            full.setContentView(view);full.show();enterSettings(view);view.requestFocus();
+            WALLPAPER_IMAGE_EXECUTOR.execute(()->{
+                Bitmap image=samplePhoto(name,1280,720);
+                mainHandler.post(()->{if(full.isShowing()&&image!=null)view.setImageBitmap(image);});
+            });
+        }
+        void addCard(LinearLayout row,int i){
+            FrameLayout card=cards[i]=new FrameLayout(Home.this);
+            card.setFocusable(true);card.setClickable(true);disablePlatformFocusHighlight(card);
+            card.setBackground(round(0xff141b22,dp(15)));card.setClipToOutline(true);
+            TextView state=status[i]=text("",13,Color.WHITE,Typeface.DEFAULT);
+            state.setGravity(Gravity.CENTER);card.addView(state,new FrameLayout.LayoutParams(MATCH,MATCH));
+            ImageView photo=photos[i]=new ImageView(Home.this);photo.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            card.addView(photo,new FrameLayout.LayoutParams(MATCH,MATCH));
+            TextView mark=ticks[i]=text("",17,Color.WHITE,Typeface.DEFAULT_BOLD);mark.setGravity(Gravity.CENTER);
+            FrameLayout.LayoutParams tl=new FrameLayout.LayoutParams(dp(26),dp(26),Gravity.RIGHT|Gravity.TOP);
+            tl.rightMargin=tl.topMargin=dp(10);card.addView(mark,tl);
+            card.setOnFocusChangeListener((v,f)->{
+                GradientDrawable edge=round(Color.TRANSPARENT,dp(15));
+                edge.setStroke(dp(1),0x55ffffff);
+                card.setForeground(edge);
+            });
+            card.setOnClickListener(v->{
+                String name=items.get(offset+i);
+                if(checked.size()==1&&checked.contains(name)){
+                    Toast.makeText(Home.this,"Keep at least one wallpaper selected",Toast.LENGTH_SHORT).show();return;
+                }
+                if(!checked.add(name))checked.remove(name);
+                inherit=false;persist();updateMarks();
+            });
+            card.setOnLongClickListener(v->{preview(items.get(offset+i),photo);return true;});
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,MATCH,1);
+            lp.setMargins(dp(6),dp(6),dp(6),dp(6));row.addView(card,lp);
+        }
+        void open(){
+            LinearLayout body=new SlidingSettings(true);body.setOrientation(LinearLayout.VERTICAL);
+            body.setPadding(dp(36),dp(22),dp(36),dp(24));
+            body.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{glassBase,0xff0a0c11,0xff101419}));
+            LinearLayout top=new LinearLayout(Home.this);top.setGravity(Gravity.CENTER_VERTICAL);
+            top.addView(text(slot==0?"Choose wallpapers":periods[slot],28,Color.WHITE,Typeface.DEFAULT_BOLD),new LinearLayout.LayoutParams(0,WRAP,1));
+            top.addView(count);body.addView(top,new LinearLayout.LayoutParams(MATCH,dp(45)));
+            body.addView(hint,new LinearLayout.LayoutParams(MATCH,dp(32)));
+            for(int r=0;r<2;r++){
+                LinearLayout row=new LinearLayout(Home.this);
+                for(int c=0;c<4;c++)addCard(row,r*4+c);
+                body.addView(row,new LinearLayout.LayoutParams(MATCH,0,1));
+            }
+            if(items.size()>8){
+                button("Previous",()->display(offset==0?(items.size()-1)/8:offset/8-1));
+                button("Next",()->display(offset+8>=items.size()?0:offset/8+1));
+            }
+            button(slot==0?"Use all":"Use main",()->{
+                checked.clear();checked.addAll(slot==0?items:chosenSlides(0));inherit=true;persist();updateMarks();
+            });
+            button("Clear / Undo",()->{
+                if(checked.isEmpty()){
+                    inherit=!prefs.contains(key);checked.addAll(chosenSlides(slot));
+                }else checked.clear();
+                updateMarks();
+            });
+            button("Save & close",()->{
+                if(checked.isEmpty()){Toast.makeText(Home.this,"Choose a photo or undo",Toast.LENGTH_SHORT).show();return;}
+                finishSelection();
+            });
+            LinearLayout.LayoutParams bar=new LinearLayout.LayoutParams(MATCH,dp(46));bar.topMargin=dp(12);
+            body.addView(actions,bar);
+            box.setContentView(body);box.show();enterSettings(body);
+            box.getWindow().setLayout(MATCH,MATCH);
+            display(0);
+        }
+    }
+
+    private Bitmap samplePhoto(String name,int w,int h){
+        File file=new File(wallpaperDir(),name);
+        boolean built=BUILTIN.equals(name);
+        BitmapFactory.Options o=new BitmapFactory.Options();o.inScaled=false;o.inJustDecodeBounds=true;
+        try{
+            if(built)BitmapFactory.decodeResource(getResources(),R.drawable.doom,o);
+            else BitmapFactory.decodeFile(file.getPath(),o);
+            if(o.outWidth<=0||o.outHeight<=0)return null;
+            o.inJustDecodeBounds=false;o.inSampleSize=1;o.inPreferredConfig=Bitmap.Config.RGB_565;
+            while((o.outWidth/o.inSampleSize>2*w||o.outHeight/o.inSampleSize>2*h)
+                    &&o.inSampleSize<32768)o.inSampleSize*=2;
+            Bitmap b=built?BitmapFactory.decodeResource(getResources(),R.drawable.doom,o):BitmapFactory.decodeFile(file.getPath(),o);
+            if(b==null)return null;
+            float ratio=Math.min(w/(float)b.getWidth(),h/(float)b.getHeight());
+            if(ratio>=1)return b;
+            Bitmap small=Bitmap.createScaledBitmap(b,Math.max(1,Math.round(b.getWidth()*ratio)),Math.max(1,Math.round(b.getHeight()*ratio)),true);
+            if(small!=b)b.recycle();
+            return small;
+        }catch(RuntimeException|OutOfMemoryError bad){return null;}
+    }
+    private String thumbKey(String name){
+        File f=new File(wallpaperDir(),name);
+        return "thumb:"+name+":"+f.length()+":"+f.lastModified();
+    }
+    private Bitmap cachedPhoto(String name,String key){
+        Bitmap b=WALLPAPER_THUMB_CACHE.get(key);
+        if(b==null){
+            b=samplePhoto(name,320,180);
+            if(b!=null)WALLPAPER_THUMB_CACHE.put(key,b);
+        }
+        return b;
+    }
+    private void fetchTile(ImageView view,TextView status,String name){
+        String key=thumbKey(name);view.setTag(key);
+        Bitmap cached=WALLPAPER_THUMB_CACHE.get(key);
+        if(cached!=null){view.setImageBitmap(cached);if(status!=null)status.setText("");return;}
+        WALLPAPER_THUMB_EXECUTOR.execute(()->{
+            Bitmap b=cachedPhoto(name,key);
+            mainHandler.post(()->{
+                if(!key.equals(view.getTag()))return;
+                if(status!=null)status.setText(b==null?"Preview unavailable":"");
+                if(b!=null)view.setImageBitmap(b);
+            });
+        });
+    }
+    private void warmTiles(){
+        WALLPAPER_THUMB_EXECUTOR.execute(()->{
+            List<String> files=collection();
+            for(int i=0;i<Math.min(8,files.size());i++)cachedPhoto(files.get(i),thumbKey(files.get(i)));
+        });
+    }
     private void refreshGlass(View v) {
+        if(v==root && "settings".equals(page))updateSettingsTheme();
         if (v instanceof GlassCard) ((GlassCard)v).refreshFocusEffectColor();
         if (v instanceof RoundedTileArtView) { ((RoundedTileArtView)v).tint(); v.invalidate(); }
+        if(v instanceof TextView && "glassSettingIcon".equals(v.getTag()))((TextView)v).setTextColor(iconGlassGlyphColor());
+        if (v instanceof NavGlyphView) v.invalidate();
         if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup)v;
             for (int i=0;i<group.getChildCount();i++) refreshGlass(group.getChildAt(i));
@@ -2284,7 +4063,7 @@ public final class Home extends Activity {
         scroll.setHorizontalScrollBarEnabled(false); scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         scroll.setClipChildren(false); scroll.setClipToPadding(false); scroll.setFocusable(false);
         scroll.setSmoothScrollingEnabled(false); // our centering animator owns scrollX
-        LinearLayout strip = new LinearLayout(this); strip.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout strip = new SlidingSettings(true); strip.setGravity(Gravity.CENTER_VERTICAL);
         strip.setClipChildren(false); strip.setClipToPadding(false);
         int sidePadding = Math.max(0, (screenWidth - cardWidth) / 2);
         strip.setPadding(sidePadding, 0, sidePadding, 0);
@@ -2354,7 +4133,7 @@ public final class Home extends Activity {
         card.setBackground(round(0xFF182124, dp(9))); card.setClipToOutline(true);
         disablePlatformFocusHighlight(card);
         ImageView thumbnail = new ImageView(this); thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        if (BUILTIN.equals(file)) thumbnail.setImageResource(R.drawable.doom);
+        if (BUILTIN.equals(file)) fetchTile(thumbnail,null,BUILTIN);
         else loadWallpaperThumbnail(thumbnail, new File(wallpaperDir(), file));
         card.addView(thumbnail, new FrameLayout.LayoutParams(MATCH, MATCH));
         if (selected) {
@@ -2372,7 +4151,7 @@ public final class Home extends Activity {
             card.animate().cancel();
             card.setTranslationZ(focused ? dp(4) : 0f);
             card.animate().alpha(focused ? 1f : .50f).scaleX(focused ? 1.19f : .85f)
-                    .scaleY(focused ? 1.19f : .85f).setDuration(280L).setInterpolator(EASE_MOVE).start();
+                    .scaleY(focused ? 1.19f : .85f).setDuration(165L).setInterpolator(settingsEase).start();
             if (focused) {
                 if (card.getParent() instanceof View && ((View) card.getParent()).getParent() instanceof GalleryCarouselScroll) {
                     GalleryCarouselScroll carousel = (GalleryCarouselScroll) ((View) card.getParent()).getParent();
@@ -2512,23 +4291,7 @@ public final class Home extends Activity {
     }
 
     private void loadWallpaperThumbnail(ImageView preview, File image) {
-        int width = dp(360), height = dp(200);
-        String key = image.getAbsolutePath() + ":" + image.lastModified() + ":" + image.length() + ":" + width + "x" + height;
-        preview.setTag(key);
-        preview.setBackgroundColor(0x33242C38);
-        Bitmap cached = WALLPAPER_THUMB_CACHE.get(key);
-        if (cached != null && !cached.isRecycled()) {
-            preview.setImageBitmap(cached);
-            return;
-        }
-        WALLPAPER_THUMB_EXECUTOR.execute(() -> {
-            Bitmap thumbnail = decodeImage(image, width, height);
-            if (thumbnail == null) return;
-            WALLPAPER_THUMB_CACHE.put(key, thumbnail);
-            mainHandler.post(() -> {
-                if (key.equals(preview.getTag()) && !thumbnail.isRecycled()) preview.setImageBitmap(thumbnail);
-            });
-        });
+        fetchTile(preview,null,image.getName());
     }
 
     private void addAction(LinearLayout list, String title, String detail, String glyph, Runnable onClick) {
@@ -2544,9 +4307,13 @@ public final class Home extends Activity {
     private void addAction(LinearLayout list, String title, String detail, String glyph,
                           float heightDp, float iconWidthDp, float iconGapDp, Runnable onClick) {
         GlassCard card = glass(16); LinearLayout row = new LinearLayout(this); row.setGravity(Gravity.CENTER_VERTICAL);
-        TextView icon = text(glyph, 21, 0xFFFFD49A, Typeface.create("sans-serif-light", 0));
+        if("settings".equals(page)){
+            card.setFloatingStyle(true);card.setClipToOutline(false);
+            card.setAlpha(.78f);card.setOnFocusChangeListener((v,f)->focusSetting(v,f));
+        }
+        TextView icon = text(glyph, 21, iconGlassGlyphColor(), Typeface.create("sans-serif-light", 0));
         icon.setGravity(Gravity.CENTER);
-        if ("●".equals(glyph)) icon.setTextColor(getFocusEffectColor());
+        if("settings".equals(page))icon.setTag("glassSettingIcon");
         LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(iconWidthDp), MATCH); ilp.rightMargin = dp(iconGapDp); row.addView(icon, ilp);
         LinearLayout labels = new LinearLayout(this); labels.setOrientation(LinearLayout.VERTICAL);
         labels.addView(text(title, 16, 0xFFF3F3F5, Typeface.create("sans-serif-medium", 0)));
@@ -2829,6 +4596,46 @@ public final class Home extends Activity {
         return Bitmap.createBitmap(mask,w,h,Bitmap.Config.ARGB_8888);
     }
 
+    // App tiles and top controls use one palette, one opacity, and one glass rim.
+    private int iconGlassGlyphColor() {
+        return iconStyle == 2 ? luminous : Color.WHITE;
+    }
+
+    private void drawIconGlassBase(Canvas canvas, RectF bounds, float corner, Paint pane) {
+        pane.setShader(null);
+        pane.setStyle(Paint.Style.FILL);
+        pane.setColor(glassBase);
+        pane.setAlpha(Math.round(2.55f*(100-transparency)));
+        canvas.drawRoundRect(bounds, corner, corner, pane);
+    }
+
+    private int iconGlassFocusColor() {
+        // System symbols have no branded artwork. Use the same wallpaper palette
+        // for their Colour on Focus fill, with sufficient contrast for the symbol.
+        return Color.rgb(
+                Math.round((Color.red(glassBase)+Color.red(accent))*.5f),
+                Math.round((Color.green(glassBase)+Color.green(accent))*.5f),
+                Math.round((Color.blue(glassBase)+Color.blue(accent))*.5f));
+    }
+
+    private void drawIconGlassRim(Canvas canvas, RectF bounds, float corner, Paint pane,
+                                  float focus, float thickness) {
+        float mix = Math.max(0f, Math.min(1f, focus));
+        pane.setShader(null);
+        pane.setStyle(Paint.Style.STROKE);
+        if (mix > 0f && iconStyle == 2) {
+            pane.setStrokeWidth(dpF(9f)*thickness);
+            pane.setColor(accent);
+            pane.setAlpha(Math.round(52f*mix));
+            canvas.drawRoundRect(bounds, corner, corner, pane);
+        }
+        int idleAlpha = iconStyle == 2 ? 160 : 65;
+        pane.setStrokeWidth(dpF(1.6f+1.8f*mix)*thickness);
+        pane.setColor(accent);
+        pane.setAlpha(Math.round(idleAlpha+(215-idleAlpha)*mix));
+        canvas.drawRoundRect(bounds, corner, corner, pane);
+    }
+
     private final class RoundedTileArtView extends View {
         private final AppItem item;
         private final float radius;
@@ -2842,11 +4649,23 @@ public final class Home extends Activity {
         private android.animation.ValueAnimator fade;
         private float reveal;
         private boolean highlighted;
+        private float tileFocus=-1f;
+        private int sweepDirection;
+        private final Paint sheenPaint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Matrix sheenMatrix=new Matrix();
+        private final android.graphics.LinearGradient sheenBand=new android.graphics.LinearGradient(
+            -1,0,1,0,new int[]{0x00ffffff,0x38ffffff,0x00ffffff},null,Shader.TileMode.CLAMP);
+        void syncTileFocus(float progress){
+            if(tileFocus==progress)return;
+            tileFocus=progress;
+            if(iconStyle==1)reveal=progress;
+            invalidate();
+        }
 
         void focusLogo(boolean focused) {
             highlighted = focused;
             invalidate();
-            if (iconStyle != 1) return;
+            if (tileFocus>=0f || iconStyle != 1) return;
             if (fade != null) fade.cancel();
             fade = android.animation.ValueAnimator.ofFloat(reveal, focused ? 1f : 0f);
             fade.setDuration(170);
@@ -2892,7 +4711,7 @@ public final class Home extends Activity {
         }
 
         private void tint() {
-            int c = iconStyle == 2 ? luminous : Color.WHITE;
+            int c = iconGlassGlyphColor();
             int level = 255 - (255-brightness)/3;
             logo.setColorFilter(new LightingColorFilter(Color.rgb(Color.red(c)*level/255,
                     Color.green(c)*level/255,Color.blue(c)*level/255),0));
@@ -2911,26 +4730,27 @@ public final class Home extends Activity {
             super.onDraw(canvas);
             if (paint.getShader() == null) return;
             float corner = Math.min(radius, Math.min(bounds.width(), bounds.height()) * .5f);
-            pane.setStyle(Paint.Style.FILL);
-            pane.setColor(glassBase);
-            pane.setAlpha(Math.round(2.55f*(100-transparency)));
-            canvas.drawRoundRect(bounds, corner, corner, pane);
+            drawIconGlassBase(canvas, bounds, corner, pane);
             if (logo.getShader()!=null) canvas.drawRoundRect(bounds, corner, corner, logo);
             if (reveal>0) {
                 paint.setAlpha(Math.round(255*reveal));
                 canvas.drawRoundRect(bounds, corner, corner, paint);
             }
-            pane.setStyle(Paint.Style.STROKE);
-            if (highlighted && iconStyle == 2) {
-                pane.setStrokeWidth(dpF(9f));
-                pane.setColor(accent);
-                pane.setAlpha(52);
-                canvas.drawRoundRect(bounds, corner, corner, pane);
+            // Only the incoming tile can draw the accent. Its own canvas inherits
+            // all tilt, scale, lift and scroll transforms, even during a reversal.
+            float focus=highlighted?(tileFocus<0f?1f:tileFocus):0f;
+            if(sweepDirection!=0 && focus>0f && focus<1f){
+                boolean vertical=Math.abs(sweepDirection)==2;
+                float size=vertical?bounds.height():bounds.width();
+                float center=((sweepDirection>0?focus:1f-focus)*1.8f-.4f)*size;
+                sheenMatrix.setScale(.4f*size,1f);
+                if(vertical)sheenMatrix.postRotate(90f);
+                sheenMatrix.postTranslate(vertical?0:center,vertical?center:0);
+                sheenBand.setLocalMatrix(sheenMatrix);
+                sheenPaint.setShader(sheenBand);
+                canvas.drawRoundRect(bounds,corner,corner,sheenPaint);
             }
-            pane.setStrokeWidth(dpF(highlighted ? 3.4f : 1.6f));
-            pane.setColor(accent);
-            pane.setAlpha(highlighted ? 215 : iconStyle==2 ? 160 : 65);
-            canvas.drawRoundRect(bounds, corner, corner, pane);
+            drawIconGlassRim(canvas,bounds,corner,pane,focus,1f);
         }
     }
 
@@ -3121,7 +4941,7 @@ public final class Home extends Activity {
                 wallpaperTransferStatus = null;
                 if ("background".equals(page)) showPage("background");
             });
-            dialog.show();
+            dialog.show();animateSettingsDialog(dialog);
             dialog.getWindow().setLayout(dp(900), WRAP);
         } catch (Exception e) {
             server.close();
@@ -3174,7 +4994,7 @@ public final class Home extends Activity {
         warningParams.topMargin = dp(6);
         labels.addView(warning, warningParams);
         confirmation.addView(labels, new LinearLayout.LayoutParams(0, WRAP, 1f));
-        new AlertDialog.Builder(this)
+        AlertDialog removal=new AlertDialog.Builder(this)
                 .setTitle("Confirm wallpaper deletion")
                 .setView(confirmation)
                 .setNegativeButton("Keep image", null)
@@ -3194,7 +5014,7 @@ public final class Home extends Activity {
                     } catch (Exception e) {
                         Toast.makeText(this, "Could not delete that wallpaper", Toast.LENGTH_LONG).show();
                     }
-                }).show();
+                }).show();animateSettingsDialog(removal);
     }
 
     private void importWallpaper(Uri uri) {
@@ -3250,6 +5070,7 @@ public final class Home extends Activity {
     }
 
     private void setWallpaper() {
+        finishSlide();slideBusy=false;
         if (wallpaperView == null) return;
         String file = selectedWallpaper();
         File chosen = new File(wallpaperDir(), file);
@@ -3504,11 +5325,24 @@ public final class Home extends Activity {
     private final class NavGlyphView extends View {
         private final int kind;
         private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private int brightness = 255;
         NavGlyphView(Context context, int kind) { super(context); this.kind = kind; setFocusable(false); }
+        void setDim(float dim) {
+            int next = Math.max(0, Math.min(255, Math.round(255f * (1f - dim))));
+            if (next == brightness) return;
+            brightness = next;
+            invalidate();
+        }
         @Override protected void onDraw(android.graphics.Canvas canvas) {
             super.onDraw(canvas);
             float cx = getWidth() / 2f, cy = getHeight() / 2f, u = Math.min(getWidth(), getHeight()) / 24f;
-            paint.setColor(0xFFEAF4FF); paint.setStrokeWidth(2.0f * u); paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            int glyph = iconGlassGlyphColor();
+            // Match RoundedTileArtView's logo dimming. Keep the symbol opaque so
+            // bright wallpaper cannot wash it out through view transparency.
+            int level = 255 - (255-brightness)/3;
+            paint.setColor(Color.rgb(Color.red(glyph)*level/255,
+                    Color.green(glyph)*level/255, Color.blue(glyph)*level/255));
+            paint.setStrokeWidth(2.0f * u); paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
             paint.setStrokeJoin(android.graphics.Paint.Join.ROUND); paint.setStyle(android.graphics.Paint.Style.STROKE);
             if (kind == NavGlyph.SEARCH) {
                 canvas.drawCircle(cx - 2*u, cy - 2*u, 6.5f*u, paint);
@@ -3720,9 +5554,6 @@ public final class Home extends Activity {
         private final GradientDrawable focusedBg = round(0x403F6FB0, dp(18));
         private final GradientDrawable sheen = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[] {0x32FFFFFF, 0x00FFFFFF});
-        private final GradientDrawable blueIdle = round(0xB5182B46, dp(25));
-        private final GradientDrawable blueActive = round(0xD3224568, dp(25));
-        private final GradientDrawable blueFocus = round(0x553F6FA8, dp(25));
         private boolean floatingStyle;
         private boolean appTile;
         private boolean spotlightEnabled;
@@ -3736,7 +5567,8 @@ public final class Home extends Activity {
         private float counterflowTargetY;
         private View orbitCell;
         private float orbitTargetRotation, orbitTargetY;
-        private final Paint navFocusPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint navGlassPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF navGlassBounds = new RectF();
         private final Paint spotlightDimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final int radius;
         private boolean focused, active;
@@ -3768,6 +5600,7 @@ public final class Home extends Activity {
         }
         void setSpotlightEnabled(boolean value) {
             spotlightEnabled = value;
+            if(value && roundedTileArt!=null)roundedTileArt.syncTileFocus(spotlightGlow);
             if (value) {
                 setEdgeFocused(false);
                 // Fire OS 6 may add its own focus highlight; use the spotlight alone.
@@ -3823,7 +5656,7 @@ public final class Home extends Activity {
             spotlightAnimator = motion;
             motion.setDuration(spotlightRepeatDispatch ? SPOTLIGHT_REPEAT_MS
                     : floatingStyle ? NAV_SPOTLIGHT_MS : SPOTLIGHT_MS);
-            motion.setInterpolator(EASE_MOVE);
+            motion.setInterpolator(floatingStyle ? EASE_MOVE : settingsEase);
             motion.addUpdateListener(a -> {
                 float t = (Float) a.getAnimatedValue();
                 applySpotlight(startScale + (endScale - startScale) * t,
@@ -3885,7 +5718,7 @@ public final class Home extends Activity {
             spotlightAnimator = motion;
             motion.setDuration(spotlightRepeatDispatch ? SPOTLIGHT_REPEAT_MS
                     : floatingStyle ? NAV_SPOTLIGHT_MS : SPOTLIGHT_MS);
-            motion.setInterpolator(EASE_MOVE);
+            motion.setInterpolator(floatingStyle ? EASE_MOVE : settingsEase);
             motion.addUpdateListener(a -> {
                 float t = (Float) a.getAnimatedValue();
                 applySpotlight(startScale + (endScale - startScale) * t,
@@ -3924,10 +5757,19 @@ public final class Home extends Activity {
         private void applySpotlight(float scale, float dim, float glow) {
             setScaleX(scale); setScaleY(scale);
             spotlightDim = dim; spotlightGlow = glow;
-            if (roundedTileArt != null) roundedTileArt.setDim(dim);
-            // Top-icon spotlight uses opacity, never a rectangular dark overlay
-            // or an app-sized halo. The button and glyph dimensions stay fixed.
-            if (floatingStyle) setAlpha(1f - dim);
+            if (roundedTileArt != null) {
+                roundedTileArt.syncTileFocus(glow);
+                roundedTileArt.setDim(dim);
+            }
+            // App tiles keep their glass pane opaque and dim only their artwork.
+            // Do the same for top controls instead of fading the entire button.
+            if (floatingStyle) {
+                setAlpha(1f);
+                for (int i=0;i<getChildCount();i++) {
+                    View child=getChildAt(i);
+                    if (child instanceof NavGlyphView) ((NavGlyphView)child).setDim(dim);
+                }
+            }
             if (spotlightHalo != null) spotlightHalo.setAlpha(glow);
             invalidate();
         }
@@ -3954,10 +5796,8 @@ public final class Home extends Activity {
             return Color.argb(alpha, 0, 0, 0);
         }
         void setAmbientColor(int color) { ambientColor = color; if (focused && ambientGlow != null) ambientGlow.setFocus(color, this); }
-        void setFloatingStyle(boolean enabled) { floatingStyle = enabled; if (enabled) { blueIdle.setCornerRadius(radius); blueActive.setCornerRadius(radius); blueFocus.setCornerRadius(radius); blueIdle.setOrientation(GradientDrawable.Orientation.TOP_BOTTOM); blueIdle.setColors(new int[] { 0x36F4F7FC, 0x1A171D29 });
-            blueActive.setOrientation(GradientDrawable.Orientation.TOP_BOTTOM); blueActive.setColors(new int[] { 0x52F4F7FC, 0x33171D29 });
-            blueFocus.setOrientation(GradientDrawable.Orientation.TOP_BOTTOM); blueFocus.setColors(new int[] { 0x6AFFFFFF, 0x38E0EDFF });
-            setBackground(blueIdle); setElevation(0);
+        void setFloatingStyle(boolean enabled) { floatingStyle = enabled; if (enabled) {
+            setBackground(null); setElevation(0);
             setForeground(null); setStateListAnimator(null); setClipToOutline(true); setWillNotDraw(false);
             refreshFocusEffectColor();
             disablePlatformFocusHighlight(this);
@@ -3971,8 +5811,7 @@ public final class Home extends Activity {
             setBackground(idle); setElevation(dp(4));
             setOnFocusChangeListener((v, hasFocus) -> {
                 if (roundedTileArt != null) roundedTileArt.focusLogo(hasFocus);
-                focused = hasFocus; setBackground(appTile ? null : floatingStyle
-                        ? (active ? blueActive : blueIdle)
+                focused = hasFocus; setBackground(appTile || floatingStyle ? null
                         : (focused ? focusedBg : active ? activeBg : idle));
                 if (spotlightEnabled) {
                     final List<GlassCard> group = spotlightGroup(this);
@@ -4004,10 +5843,13 @@ public final class Home extends Activity {
                 invalidate();
             });
         }
-        void setActive(boolean value) { active=value; if (!focused || floatingStyle) setBackground(appTile ? null : floatingStyle ? (active ? blueActive : blueIdle) : (active ? activeBg : idle)); }
+        void setActive(boolean value) {
+            active=value;
+            if (floatingStyle) { invalidate(); return; }
+            if (!focused) setBackground(appTile ? null : (active ? activeBg : idle));
+        }
         private float focusMix;
         private ValueAnimator mixAnimator;
-        private final Paint focusFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private void animateFocusMix(boolean on) {
             if (mixAnimator != null) mixAnimator.cancel();
             final ValueAnimator a = ValueAnimator.ofFloat(focusMix, on ? 1f : 0f);
@@ -4017,44 +5859,41 @@ public final class Home extends Activity {
             a.addUpdateListener(v -> { focusMix = (Float) v.getAnimatedValue(); invalidate(); });
             a.start();
         }
+        private float navStyleFocus() {
+            return Math.max(0f, Math.min(1f, spotlightEnabled ? spotlightGlow : focusMix));
+        }
         @Override protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-            if (!floatingStyle || focusMix <= 0f) return;
-            if (focusFillPaint.getShader() == null) {
-                focusFillPaint.setShader(new android.graphics.LinearGradient(0, 0, 0, getHeight(), 0x38FFFFFF, 0x1EE0EDFF, android.graphics.Shader.TileMode.CLAMP));
+            if (!floatingStyle || getWidth() <= 0 || getHeight() <= 0) return;
+            navGlassBounds.set(0, 0, getWidth(), getHeight());
+            float corner = Math.min(radius, Math.min(getWidth(), getHeight()) * .5f);
+            drawIconGlassBase(canvas, navGlassBounds, corner, navGlassPaint);
+            // Apply the existing spotlight progress to the selected style.
+            // No extra animator, translation, scale, or duration is introduced.
+            float focus = navStyleFocus();
+            if (iconStyle == 1 && focus > 0f) {
+                navGlassPaint.setColor(iconGlassFocusColor());
+                navGlassPaint.setAlpha(Math.round(255f*focus));
+                canvas.drawRoundRect(navGlassBounds, corner, corner, navGlassPaint);
             }
-            focusFillPaint.setAlpha(Math.round(255 * focusMix));
-            canvas.drawRoundRect(0, 0, getWidth(), getHeight(), radius, radius, focusFillPaint);
         }
         private final Paint drawPaint = new Paint(3);
         private final RectF drawRect = new RectF();
         private final RectF ringRect = new RectF();
-        private final Paint lowerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final RectF rimRect = new RectF();
         private android.graphics.LinearGradient sheenShader;
         @Override protected void dispatchDraw(android.graphics.Canvas canvas) {
             android.graphics.Paint p = drawPaint;
             super.dispatchDraw(canvas);
             android.graphics.RectF r = drawRect; r.set(0, 0, getWidth(), getHeight());
-            if (roundedTileArt == null) {
+            if (roundedTileArt == null && !floatingStyle) {
                 if (sheenShader == null) sheenShader = new android.graphics.LinearGradient(0, 0, 0, getHeight() * .62f, 0x36FFFFFF, 0x00FFFFFF, android.graphics.Shader.TileMode.CLAMP);
                 p.setStyle(Paint.Style.FILL); p.setShader(sheenShader);
                 canvas.drawRoundRect(r, radius, radius, p); p.setShader(null);
             }
             if (floatingStyle) {
-                drawGlassRim(canvas, r);
-                if (spotlightEnabled && spotlightGlow > 0f) {
-                    float cx = getWidth() * .5f, cy = getHeight() * .5f;
-                    float cr = Math.min(cx, cy);
-                    navFocusPaint.setStyle(Paint.Style.FILL);
-                    navFocusPaint.setColor(Color.argb(Math.round(36f * spotlightGlow), 255, 255, 255));
-                    canvas.drawCircle(cx, cy, cr - dpF(1f), navFocusPaint);
-                    navFocusPaint.setStyle(Paint.Style.STROKE);
-                    navFocusPaint.setStrokeWidth(dpF(1.35f));
-                    navFocusPaint.setColor(Color.argb(Math.round(105f * spotlightGlow), 245, 248, 255));
-                    canvas.drawCircle(cx, cy, Math.max(0f, cr - dpF(1.15f)), navFocusPaint);
-                }
+                float focus = Math.max(navStyleFocus(), active ? .22f : 0f);
+                float corner = Math.min(radius, Math.min(r.width(),r.height())*.5f);
+                drawIconGlassRim(canvas, r, corner, navGlassPaint, focus, 1f);
             }
             if (!appTile && !floatingStyle) {
                 p.setStyle(android.graphics.Paint.Style.STROKE); p.setStrokeWidth(dp(floatingStyle ? (focused ? 2.2f : active ? 1.5f : .9f) : (focused ? 2.4f : active ? 1.2f : .8f)));
@@ -4081,25 +5920,9 @@ public final class Home extends Activity {
             } else drawEdgeSweep(canvas);
         }
 
-        /** Liquid-glass finish: a specular rim that is bright top-left and bottom-right, plus soft light along the lower edge. */
-        private void drawGlassRim(Canvas canvas, RectF r) {
-            float w = getWidth(), h = getHeight();
-            if (lowerPaint.getShader() == null) {
-                lowerPaint.setShader(new android.graphics.LinearGradient(0, h * .5f, 0, h, 0x00FFFFFF, 0x2CFFFFFF, android.graphics.Shader.TileMode.CLAMP));
-                rimPaint.setStyle(Paint.Style.STROKE);
-                rimPaint.setShader(new android.graphics.LinearGradient(0, 0, w, h, new int[] { 0xE6FFFFFF, 0x30FFFFFF, 0x16FFFFFF, 0x80FFFFFF },
-                        new float[] { 0f, .38f, .62f, 1f }, android.graphics.Shader.TileMode.CLAMP));
-            }
-            canvas.drawRoundRect(r, radius, radius, lowerPaint);
-            Paint rim = rimPaint; rim.setStrokeWidth(dpF(1.1f + .4f * focusMix));
-            RectF inner = rimRect; inner.set(r); inner.inset(dpF(.55f), dpF(.55f));
-            float cr = Math.max(0f, radius - dpF(.55f));
-            canvas.drawRoundRect(inner, cr, cr, rim);
-        }
-
         @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
             super.onSizeChanged(w, h, oldw, oldh);
-            sheenShader = null; lowerPaint.setShader(null); focusFillPaint.setShader(null);
+            sheenShader = null;
             if (w <= 0 || h <= 0) { edgePath = null; edgePathLength = 0f; return; }
             float inset = dpF(.5f);
             RectF bounds = new RectF(inset, inset, w - inset, h - inset);
